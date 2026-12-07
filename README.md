@@ -381,20 +381,76 @@ curl "http://127.0.0.1:8099/api/state?token=$TOKEN"
 
 ## 上架状态
 
-**当前未提交应用市场**，本地安装使用正常（`--nosign` 包，需在应用中心接受本地应用风险提示）。对照官方上架要求（文档 `docs/quick-started/publish-application.md` 与 `docs/faq.md`），还有三项：
+**源码已开源：<https://github.com/wintsa123/fnprint>**，`0.2.1` 可本地安装使用（`--nosign` 包，需在应用中心接受本地应用风险提示）。
 
-| 项目 | 现状 | 说明 |
+对照官方上架要求（`docs/quick-started/publish-application.md`、`docs/faq.md`、`docs/core-concepts/app-signing.md`），当前状态：
+
+| 项目 | 现状 | 是否需要改 |
 | --- | --- | --- |
-| 签名 | `--nosign` 自签证书 | 开发者中心只接受用本平台签发证书签名的包。自签证书 `subject == issuer`，上传解析阶段就会被拒 |
-| 运行身份 | `run-as = root` 生命周期脚本 | 官方明文：「配置 `run-as=root`，或 Web 服务、后台监听进程长期以 root 运行的应用不能上架」。本项目**常驻服务已经降权**（`cmd/main` 用 `runuser -u fnprint`），root 仅用于 `install_init`/`uninstall_init` 部署过滤器和 sudoers |
-| 架构 | `platform = all`，但只验证了 x86_64 | 官方要求填 `all` 时两种架构分别验证。依赖 `cups-filters`、`printer-driver-*` 均为 `amd64` 包；ARM 设备需自行验证 |
+| 架构 | `platform = x86` | ✅ 已改。原来填 `all` 但只在 amd64 验证过；官方要求填 `all` 必须两种架构分别验证 |
+| 运行身份 | `run-as = root` + `runuser` 降权 | ⚠️ 本地版保留，商店版应改 `package` |
+| 签名 | `--nosign` | ⚠️ 需平台签发证书重签 |
+| 端口声明 | 未声明 `service_port` | ⚠️ 可选直连端口是用户自选，不适合静态声明 |
 
-要真正上架，需要：
+### 关于 `run-as=root`
 
-1. 在 [开发者中心](https://developer.fnnas.com/console) 申请开发者账号，上传 `developer.csr` 换签发证书，`fnpack cert import` 后 `fnpack build`。
-2. 把 `config/privilege` 改回 `run-as: package`，并把「装 CUPS 过滤器」这件事从生命周期脚本移走。可选方向：
-   - 完全不落地过滤器（只用 CUPS 自带驱动 + `everywhere`），放弃 apt 装厂商驱动；
-   - 或改成用户名下的 `cupsd` 实例（`/usr/sbin/cupsd -c ~/.cups/cupsd.conf`），自己管理 `ServerBin`，无需写 `/usr/lib/cups/filter`。
-3. 在 `arm64` 设备上跑一遍安装/打印验证，或把 `platform` 改成 `x86`。
+官方文档 `docs/faq.md` 原文：「配置 `run-as=root`，或 Web 服务、后台监听进程长期以 root 运行的应用不能上架。」同时 `docs/core-concepts/privilege.md` 允许**生命周期脚本**用 Root 模式做特权准备，并要求降权后再对外服务。
 
-签名与私有证书不应入库：`.gitignore` 已排除 `certs/`、`*.key`、`*.crt`、`*.pem`。
+本项目实际结构符合后者的精神——`config/privilege` 虽写 `run-as: root`，但常驻服务早已降权：
+
+```bash
+# cmd/main:95
+setsid runuser -u fnprint -- env ... node "${APP_DIR}/server/server.mjs"
+```
+
+实测进程树印证了这一点：
+
+```
+3229805  1        root     runuser -u fnprint -- env PATH=... node server.mjs
+3229810  3229805  fnprint  node server.mjs          ← 真正对外服务的是这个
+```
+
+root 只用于两件事：`install_callback` 把 helper 装到 `/usr/local/lib/fnprint/`、写 `/etc/sudoers.d/fnprint-driver`。但审核看的是 `config/privilege` 这个字段本身，所以**商店版必须改成 `package`**。
+
+### 改成 `package` 的代价（已实测）
+
+我临时把 `run-as` 改成 `package` 装了一遍，结论是**打印功能完全正常，只有「自动装厂商驱动」这一项退化**：
+
+```
+[install] 驱动助手部署失败（联网安装驱动将不可用）
+→ 服务正常启动，state ok，printers ['BRIPP']，656 个 PPD 仍可用
+→ 提交打印：Jmxd0r0kwe071c7 → pages 1 / sheets 1（CUPS 队列正常，打印机本体离线）
+→ drivers/health: canInstallDrivers=false
+```
+
+原因是 `package` 模式下生命周期脚本即普通用户，既写不了 `/usr/local/lib/`，也写不了 `/etc/sudoers.d/`。这时候能用的驱动是 CUPS 自带的（`generpcl` / `generic` / `pwgrast` / `everywhere`），够覆盖绝大多数 PCL/PostScript 打印机。
+
+针对这个情况，`drivers.mjs` 已加友好的降级路径：
+
+- `installDriver()` 在调用 sudo 前先查 helper 是否存在，不存在就直接抛出可操作的说明（「请在 NAS 上执行 `sudo apt-get install -y printer-driver-xxx`」），不再把 `sudo: a password is required` 原样丢给用户；
+- `driverHealth()` 把缺失的 helper 标为 `optional: true`、`ok: true`，并返回 `canInstallDrivers: false`；
+- 前端驱动面板顶部显示黄色提示条，厂商驱动按钮变灰显示「需手动安装」，`title` 里带完整命令。
+
+截图对比：root 模式下是五个绿勾；package 模式下前两项变成 `–`（可选跳过），并多出一条黄色说明。
+
+### 上架前要做的三件事
+
+1. **换证书**：在 [开发者中心](https://developer.fnnas.com/console/) 申请账号 → 开发者证书管理 → 上传 CSR → 下载 `.crt` → `fnpack cert import -key ./developer.key -crt ./developer.crt` → `fnpack build`（不带 `--nosign`）。
+   - 本仓库已备好一份符合官方 `-subj` 格式的 CSR：见下节。
+2. **改运行身份**：`config/privilege` 改 `"run-as": "package"`，并从 `install_callback` / `uninstall_callback` / `upgrade_callback` 里移除 helper 部署与 sudoers 写入（保留 `main start/stop` 与数据目录属主纠正）。
+3. **补 `service_port`**（可选）：直连端口是用户在设置页自选的（默认 8099），静态声明会和这个设计冲突。若审核要求，可改成固定 8099 并在 `checkport=true` 时由系统预检。
+
+### 签名材料（不入库）
+
+`.gitignore` 已排除 `certs/`、`*.key`、`*.crt`、`*.pem`。生成 CSR 的过程：
+
+```bash
+mkdir -p /vol1/fnprint-signing && cd /vol1/fnprint-signing
+openssl req -new -newkey rsa:2048 -nodes \
+  -keyout developer.key -out developer.csr \
+  -subj "/CN=fnOS Development/O=fnOS/OU=P1"
+chmod 600 developer.key
+# 只上传 developer.csr，私钥留在本机
+```
+
+**私钥绝不能进仓库、不能进 `.fpk` 包。**

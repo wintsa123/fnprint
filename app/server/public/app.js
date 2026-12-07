@@ -1516,11 +1516,19 @@ async function openDriverPicker(c) {
   // 健康检查结果先展示，helper 不可用时驱动装不上，要提前告知
   let health = null;
   try { health = await api('drivers/health'); } catch { /* 忽略 */ }
+  const canInstall = health ? health.canInstallDrivers !== false : true;
   if (health && !health.ok) {
     const bad = (health.checks || []).filter((x) => !x.ok);
     body.appendChild(el('div', { class: 'driver-status bad' }, [
       el('div', { text: '驱动安装环境不完整，联网安装可能失败：' }),
       ...bad.map((x) => el('div', { style: 'margin-top:4px;font-size:11.5px', text: `· ${x.name}：${x.detail || '不可用'}` })),
+    ]));
+  }
+  // 普通用户运行形态（应用商店版）：装不了系统包，明确告诉用户该怎么做
+  if (!canInstall) {
+    body.appendChild(el('div', { class: 'driver-status warn' }, [
+      el('div', { text: '当前为普通用户运行形态，不能自动安装厂商驱动。' }),
+      el('div', { style: 'margin-top:4px;font-size:11.5px', text: '通用驱动（PCL / PostScript / PWG Raster）可直接使用；需要厂商驱动时，请在 NAS 上用管理员账号执行 apt-get install 安装对应 printer-driver-* 包，装好后回到这里点「重新扫描」。' }),
     ]));
   }
 
@@ -1548,11 +1556,18 @@ async function openDriverPicker(c) {
         el('div', { class: 'sub', text: [s.vendor, s.pkg, s.size ? fmtBytes(s.size) : '内置'].filter(Boolean).join(' · ') }),
         el('div', { class: 'sub', text: s.uncovered ? `${s.summary || ''}（${s.why}，强行使用可能打出乱码）` : (s.summary || '') }),
       ]),
-      el('button', {
-        class: isRec ? 'btn primary sm' : 'btn sm',
-        text: s.installed ? '使用' : (isGeneric ? '使用' : '安装并使用'),
-        onclick: () => useDriver(c, s),
-      }),
+      (() => {
+        // 需要装包但当前形态装不了：按钮禁用并说明原因，避免点了才报错
+        const needInstall = !s.installed && !isGeneric;
+        const blocked = needInstall && !canInstall;
+        return el('button', {
+          class: isRec && !blocked ? 'btn primary sm' : 'btn sm',
+          text: blocked ? '需手动安装' : (s.installed || isGeneric ? '使用' : '安装并使用'),
+          disabled: blocked,
+          title: blocked ? `请先在 NAS 上执行：sudo apt-get install -y ${s.pkg}` : '',
+          onclick: () => { if (!blocked) useDriver(c, s); },
+        });
+      })(),
     ]);
     body.appendChild(row);
   }
@@ -1932,11 +1947,17 @@ function renderInstalledDrivers(box, d) {
 
   const health = d.health;
   if (health && st) {
-    const bad = (health.checks || []).filter((x) => !x.ok && x.name !== '已安装驱动');
+    const bad = (health.checks || []).filter((x) => !x.ok && !x.optional);
     if (bad.length) {
       st.appendChild(el('div', { class: 'driver-status bad', style: 'margin-top:8px' }, [
         el('div', { text: '驱动安装环境有问题：' }),
         ...bad.map((x) => el('div', { style: 'margin-top:4px;font-size:11.5px', text: `· ${x.name}：${x.detail || '不可用'}` })),
+      ]));
+    }
+    if (health.canInstallDrivers === false) {
+      st.appendChild(el('div', { class: 'driver-status warn', style: 'margin-top:8px' }, [
+        el('div', { text: '当前为普通用户运行形态，不自动安装厂商驱动。' }),
+        el('div', { style: 'margin-top:4px;font-size:11.5px', text: '通用驱动可正常使用。需要厂商驱动时，请在 NAS 上以管理员执行 apt-get install printer-driver-<厂商>，装完点「重新扫描」。' }),
       ]));
     }
   }
@@ -1963,7 +1984,7 @@ async function checkDriverHealth() {
       el('div', { text: h.ok ? '驱动安装环境正常。' : '驱动安装环境有问题：' }),
       ...(h.checks || []).map((c) => el('div', {
         style: 'margin-top:4px;font-size:11.5px',
-        text: `${c.ok ? '✓' : '✗'} ${c.name}：${c.detail || ''}`,
+        text: `${c.ok ? (c.optional ? '–' : '✓') : '✗'} ${c.name}：${c.detail || ''}`,
       })),
     ]));
   } catch (err) { toast(err.message, 'err'); }

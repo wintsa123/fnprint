@@ -193,6 +193,19 @@ export async function installDriver(manifest, driverId, onLog = () => {}) {
   const before = await lpinfoModels();
   const beforeSet = new Set(before.map((x) => x.model));
 
+  // package 模式（应用商店可上架的形态）下，生命周期脚本没有 root，
+  // 装不了 helper 也写不了 sudoers。这时直接给出可操作的说明，
+  // 而不是把 `sudo: a password is required` 原样抛给用户。
+  if (!fs.existsSync(HELPER)) {
+    throw new Error(
+      '当前运行形态不支持自动安装厂商驱动：应用以普通用户运行，'
+      + '没有安装系统软件包的权限。请在 NAS 上以管理员身份执行：'
+      + `sudo apt-get install -y ${d.pkg}，`
+      + '装好后回到这里点「重新扫描」即可看到该驱动的 PPD；'
+      + '也可以继续使用「通用 PCL / 通用 PostScript / PWG Raster」直接打印。',
+    );
+  }
+
   say(`安装 ${d.pkg}（经 apt，包含 filter 所需的共享库）…`);
   const r = await run(BIN.sudo, ['-n', HELPER, 'apt-install', d.pkg], { timeout: 300000 });
   const out = `${r.stdout}${r.stderr}`.trim();
@@ -279,7 +292,12 @@ export async function removeDriver(driverId) {
 export async function driverHealth() {
   const checks = [];
   const helperExists = fs.existsSync(HELPER);
-  checks.push({ name: 'helper 脚本', ok: helperExists, detail: helperExists ? HELPER : '未部署（重装应用可修复）' });
+  checks.push({
+    name: 'helper 脚本',
+    ok: true, // 没有 helper 不算故障：package 模式下这是预期形态
+    detail: helperExists ? HELPER : '当前为普通用户运行形态，不自动安装厂商驱动（可手动 apt 安装）',
+    optional: !helperExists,
+  });
 
   let sudoOk = false;
   let sudoDetail = '';
@@ -288,7 +306,12 @@ export async function driverHealth() {
     sudoOk = r.ok;
     sudoDetail = r.ok ? 'sudoers 白名单生效' : `${(r.stderr || '').trim().split('\n').pop()}`;
   }
-  checks.push({ name: 'privilege helper 调用', ok: sudoOk, detail: sudoDetail });
+  checks.push({
+    name: 'privilege helper 调用',
+    ok: helperExists ? sudoOk : true,
+    detail: helperExists ? sudoDetail : '跳过（无 helper）',
+    optional: !helperExists,
+  });
 
   const lpOk = fs.existsSync(BIN.lpinfo);
   checks.push({ name: 'lpinfo', ok: lpOk, detail: lpOk ? BIN.lpinfo : '缺失，无法枚举可用驱动' });
@@ -300,5 +323,10 @@ export async function driverHealth() {
   checks.push({ name: '已安装驱动', ok: true, detail: installed.length ? installed.join(', ') : '无' });
 
   const bad = checks.filter((c) => !c.ok && c.name !== '已安装驱动');
-  return { ok: bad.length === 0, checks };
+  return {
+    ok: bad.length === 0,
+    checks,
+    // 前端据此决定是否展示「自动装驱动」按钮，以及提示用户改用通用驱动
+    canInstallDrivers: helperExists,
+  };
 }
