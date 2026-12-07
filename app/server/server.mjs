@@ -24,7 +24,7 @@ const SOCKET_PATH = process.env.SOCKET_PATH || path.join(process.env.TRIM_APPDES
 const DIRECT_PORT = Number(process.env.FNPRINT_DIRECT_PORT || 0);
 const MAX_UPLOAD = Number(process.env.FNPRINT_MAX_UPLOAD || 4 * 1024 * 1024 * 1024);
 
-const VERSION = '0.2.4';
+const VERSION = '0.2.5';
 
 /** 终态：这些状态下的作业不可能再被取消/暂停/恢复。 */
 const TERMINAL_STATUS = ['completed', 'canceled', 'failed'];

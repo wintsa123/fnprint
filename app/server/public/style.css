@@ -808,12 +808,25 @@ input[type="checkbox"], input[type="radio"] {
 .opt-grid .field { margin-bottom: 0; min-width: 0; }
 .opt-grid .field-wide { grid-column: 1 / -1; }
 .opt-grid .field[hidden] { display: none; }
+/* 提交按钮已移到顶栏（刷新右侧），这里只留封面页开关。 */
 .opt-actions {
   display: flex; align-items: center; gap: 10px;
   margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line);
 }
 .opt-actions .spacer { flex: 1; }
 .opt-actions .switch { margin: 0; }
+
+/* 顶栏的提交按钮。只在「打印」页出现——在别的页点它会跳过参数预览直接提交，
+   是个容易误触的坑，所以按视图隐藏。 */
+#printBtn { flex: 0 0 auto; white-space: nowrap; }
+#printBtn[hidden] { display: none; }
+
+@media (max-width: 720px) {
+  header.top { gap: 8px; padding: 10px 12px; flex-wrap: wrap; }
+  /* 窄屏下把品牌名收起来，优先保证按钮可见可点。 */
+  header.top .brand span:not(.logo) { display: none; }
+  #printBtn { padding: 7px 12px; }
+}
 
 /* 页码输入框：全局 input{width:100%} 在 flex 容器里会被拉伸成一大条，
    这里锁死宽度并禁止伸缩。 */

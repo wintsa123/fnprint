@@ -1254,6 +1254,8 @@ async function submitPrint() {
     $('#optPages').value = '';
     $('#optTitle').value = '';
     await loadJobs();
+    // 按钮在顶栏，提交后不跳转的话用户看不出发生了什么，只能等 toast 消失。
+    switchTab('jobs');
   } catch (err) {
     toast(err.message, 'err');
   } finally {
@@ -2094,12 +2096,29 @@ async function loadLogs() {
 
 /* ---------------- 视图切换 ---------------- */
 
+let currentView = 'print';
+
 function switchTab(view) {
+  currentView = view;
   $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
+  syncPrintButton();
   if (view === 'jobs') loadJobs();
   if (view === 'printers') renderPrinterList();
   if (view === 'settings') { renderSettings(); loadDriverPanel(); loadLogs(); }
+}
+
+/**
+ * 提交按钮只在「打印」页出现。
+ * 它现在在顶栏，任何页面都点得到；在队列/设置页点它会让用户以为在操作当前页，
+ * 实际是把打印页里残留的文件提交出去，很容易误触。
+ */
+function syncPrintButton() {
+  const btn = $('#printBtn');
+  if (!btn) return;
+  const onPrintView = currentView === 'print';
+  btn.hidden = !onPrintView;
+  if (!isBusy) btn.textContent = '开始打印';
 }
 
 /* ---------------- 事件绑定 ---------------- */
