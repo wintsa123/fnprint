@@ -1,5 +1,5 @@
 appname                    = fnprint
-version                    = 0.2.5
+version                    = 0.2.6
 display_name               = 打印中心
 desc                       = 局域网打印机接入与远程文件打印。通过飞牛统一网关（局域网、fnConnect 远程、公网反向代理）或可选的令牌直连端口，上传或拉取文件后按打印机能力设置纸张、双面、份数、每张页数、页码范围、缩放、方向等参数打印。支持队列管理、任务历史与共享目录投递。
 source                     = thirdparty
@@ -16,4 +16,4 @@ desktop_applaunchname      = fnprint.main
 ctl_stop                   = true
 checkport                  = false
 disable_authorization_path = false
-changelog                  = 0.2.5：「开始打印」按钮移到顶栏刷新按钮右侧，全页常驻不用滚到底部找；提交成功后自动切到队列页，提交结果直接可见；非打印页自动隐藏该按钮，避免误触提交打印页残留的文件；窄屏下顶栏自动换行并收起品牌名，保证按钮可点。
+changelog                  = 0.2.6：新增证件模式（身份证/银行卡/护照），勾选后对图片做光照均匀化、压白底、提对比、锐化，并把内嵌图提到 300dpi，解决打印后整张发灰发黑、文字发糊的问题；预览同步套用该效果，勾选即可看到最终出纸效果。

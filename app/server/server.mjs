@@ -24,7 +24,7 @@ const SOCKET_PATH = process.env.SOCKET_PATH || path.join(process.env.TRIM_APPDES
 const DIRECT_PORT = Number(process.env.FNPRINT_DIRECT_PORT || 0);
 const MAX_UPLOAD = Number(process.env.FNPRINT_MAX_UPLOAD || 4 * 1024 * 1024 * 1024);
 
-const VERSION = '0.2.5';
+const VERSION = '0.2.6';
 
 /** 终态：这些状态下的作业不可能再被取消/暂停/恢复。 */
 const TERMINAL_STATUS = ['completed', 'canceled', 'failed'];
@@ -681,9 +681,13 @@ async function handleApi(req, res, url, auth) {
       orientation: q.get('orientation') || '',
       scaling: q.get('scaling') || '',
       pageRanges: q.get('pageRanges') || '',
+      docmode: q.get('docmode') || '',
     };
     const media = rawOpts.paper ? pickMedia(caps?.media, rawOpts.paper) : null;
     const orientationEnum = ORIENTATION_ENUM[rawOpts.orientation];
+
+    // 证件模式也要进签名：勾选后预览必须重算，否则看到的还是未增强的旧图。
+    const docmode = rawOpts.docmode === 'certificate' ? 'certificate' : '';
 
     const imposeOpts = {
       impose: wantImpose && Boolean(ppd),
@@ -694,6 +698,7 @@ async function handleApi(req, res, url, auth) {
       orientation: orientationEnum,
       scaling: rawOpts.scaling,
       pageRanges: rawOpts.pageRanges,
+      docmode,
       signature: [
         printerName || 'nop',
         media || 'na',
@@ -702,6 +707,7 @@ async function handleApi(req, res, url, auth) {
         orientationEnum || 0,
         rawOpts.scaling || '-',
         rawOpts.pageRanges || '-',
+        docmode || '-',
       ].join('_').replace(/[^A-Za-z0-9_.-]/g, '-'),
     };
 
@@ -1171,7 +1177,7 @@ im.save(sys.argv[2], "PNG")
       return r.ok ? { file: target, imposed: false } : null;
     }
 
-    const conv = await convert.toPdf(meta.path, path.join(work, 'src'), {});
+    const conv = await convert.toPdf(meta.path, path.join(work, 'src'), { docmode: opts.docmode });
     let pdf = conv.pdf;
     let imposed = false;
 
@@ -1338,6 +1344,9 @@ async function runJob(jobId, metas, printer, options) {
         paper: options.paper,
         grayscale: options.colorMode === 'monochrome',
         rotate: options.rotate,
+        // 证件模式：压白底 + 提对比 + 锐化 + 300dpi。只对图片生效，
+        // PDF 走 gs 链路本来就有向量精度，不需要也不该二次处理。
+        docmode: options.docmode,
       });
       pdfs.push(conv.pdf);
       pages += conv.pages || 0;

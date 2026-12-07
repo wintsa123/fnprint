@@ -815,6 +815,8 @@ input[type="checkbox"], input[type="radio"] {
 }
 .opt-actions .spacer { flex: 1; }
 .opt-actions .switch { margin: 0; }
+/* 证件模式开关的括号说明，比 label 正文淡一档，不抢视线。 */
+.hint-inline { color: var(--muted); font-weight: 400; }
 
 /* 顶栏的提交按钮。只在「打印」页出现——在别的页点它会跳过参数预览直接提交，
    是个容易误触的坑，所以按视图隐藏。 */

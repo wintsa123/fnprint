@@ -566,9 +566,9 @@ function previewQuery(page) {
   qs.set('full', '1');
   qs.set('page', String(page));
   qs.set('t', String(p.file.createdAt || 0));
+  const o = collectOptions();
   if (p.imposed && printer) {
     qs.set('printer', printer.name);
-    const o = collectOptions();
     if (o.paper) qs.set('paper', o.paper);
     if (o.numberUp) qs.set('numberUp', o.numberUp);
     if (o.sides) qs.set('sides', o.sides);
@@ -576,6 +576,8 @@ function previewQuery(page) {
     if (o.scaling) qs.set('scaling', o.scaling);
     if (o.pageRanges) qs.set('pageRanges', o.pageRanges);
   }
+  // 证件模式和拼版无关：不勾拼版也要让预览走增强，否则勾了开关画面没反应。
+  if (o.docmode) qs.set('docmode', o.docmode);
   return qs.toString();
 }
 
@@ -1226,6 +1228,11 @@ function collectOptions() {
     jobSheets: $('#optJobSheets').checked ? 'standard' : 'none',
     title: $('#optTitle').value.trim(),
   };
+  // 证件模式只对图片有意义：PDF/Office 是矢量或已排版内容，再走一遍
+  // 灰度增强只会破坏原有对比度，所以按文件类型决定要不要发这个参数。
+  if ($('#optDocmode').checked && state.files.some((f) => f.kind === 'image')) {
+    opts.docmode = 'certificate';
+  }
   for (const k of Object.keys(opts)) {
     if (opts[k] === '' || opts[k] === undefined) delete opts[k];
   }
@@ -2227,6 +2234,14 @@ function bind() {
     state.preview.imposed = $('#previewImposed').checked;
     state.preview.page = 1;
     syncPreviewToolbar();
+    loadPreviewImage();
+  });
+
+  // 证件模式勾选后立刻重算预览：这个开关改的是图像本身，
+  // 不重算的话用户看不到任何变化，会以为没生效。
+  $('#optDocmode').addEventListener('change', () => {
+    if (!state.preview) return;
+    state.preview.page = 1;
     loadPreviewImage();
   });
 

@@ -177,7 +177,10 @@ export async function toPdf(src, workDir, opts = {}) {
     case 'image': {
       const r = await imagesToPdf([src], out, opts);
       if (!r.ok) throw new ConvertError('图片转 PDF 失败', r.stderr);
-      pdf = out; note = 'Pillow 排版';
+      pdf = out;
+      note = opts.docmode === 'certificate'
+        ? '证件优化（压白底 + 提对比 + 锐化，300dpi）'
+        : 'Pillow 排版';
       break;
     }
     case 'text': {
@@ -268,11 +271,50 @@ margin_mm = spec.get("margin", 6)
 dpi = spec.get("dpi", 150)
 srcs = spec["sources"]
 out = spec["out"]
+docmode = spec.get("docmode") or ""
 
 MM = 25.4
 pw = int(round(target_w_mm / MM * dpi))
 ph = int(round(target_h_mm / MM * dpi))
 margin = int(round(margin_mm / MM * dpi))
+
+# 证件类输入（身份证/银行卡/护照）的专门处理。
+# 这类图通常是手机翻拍件：底纹是 220~245 的浅灰蓝，光照不均，边缘偏软。
+# 直接送激光打印机有两个后果：
+#   1. 浅底纹在半色调里落成稀疏墨点 → 整张灰蒙蒙，看起来"特别黑"
+#   2. 150dpi 嵌图被 600dpi 引擎放大 4 倍 → 笔画发虚，看起来"模糊"
+# 处理顺序按影响从大到小排：先抹平光照，再压白点，最后锐化。
+if docmode == "certificate":
+    import numpy as np
+    from PIL import ImageFilter
+
+    def _flatten(im):
+        g = im.convert("L")
+        a = np.asarray(g).astype(np.float32)
+        # 光照不均：用大半径模糊估背景亮度，除回去。
+        # 半径取图宽的 1/8，比证件本身大，不会被内容带偏。
+        r = max(20, int(im.width / 8))
+        bg = np.asarray(g.filter(ImageFilter.GaussianBlur(radius=r))).astype(np.float32)
+        bg[bg < 8] = 8
+        a = np.clip(a / bg * 205.0, 0, 255)
+        return a
+
+    def _levels(a):
+        # 白点压到 208：证件底纹、纸黄、反光统统打纯白，不给半色调留噪点。
+        # 黑点放在 42：文字本来就在 30 以下，压完更实，同时保住照片暗部层次。
+        a = np.clip((a - 42.0) * (255.0 / (208.0 - 42.0)), 0, 255)
+        # 软阈值把"接近白"直接打纯白。光照均匀化会把部分区域除到 255 以上，
+        # 锐化之后那些边界会变成稀疏噪点（实测整块斑驳）。232 以上直接归零，
+        # 下方留 12 级过渡带，避免出现生硬的白色轮廓线。
+        hi = 232.0
+        a[a > hi] = 255.0
+        band = (a > hi - 12) & (a <= hi)
+        a[band] = hi + (a[band] - (hi - 12)) * (255.0 - hi) / 12.0
+        return a
+
+    def _unsharp(im):
+        # 翻拍件边缘偏软；radius 小一点只提局部对比，不产生白边。
+        return im.filter(ImageFilter.UnsharpMask(radius=1.5, percent=150, threshold=2))
 
 frames = []
 for src in srcs:
@@ -284,6 +326,9 @@ for src in srcs:
         im = bg
     else:
         im = im.convert("RGB")
+    if docmode == "certificate":
+        a = _levels(_flatten(im))
+        im = _unsharp(Image.fromarray(a.astype(np.uint8), "L").convert("RGB"))
     frames.append(im)
 
 pages = []
@@ -305,10 +350,14 @@ async function imagesToPdf(srcs, out, opts) {
   const paper = opts.paper || 'A4';
   const size = paperSizeArgs(paper) || { width: 595, height: 842 };
   const mm = PAPER_MM[mediaToPaper(paper) || paper] || [210, 297];
+  // 证件模式把内嵌图提到 300dpi：600dpi 引擎会按 2x 插值，笔画仍然利落；
+  // 150dpi 要被放大 4 倍，边缘必然发虚。实际占用只多几百 KB，不心疼。
+  const dpi = opts.dpi ?? (opts.docmode === 'certificate' ? 300 : 150);
   const spec = {
     width: mm[0], height: mm[1],
-    margin: opts.marginMm ?? 6,
-    dpi: opts.dpi ?? 150,
+    margin: opts.marginMm ?? (opts.docmode === 'certificate' ? 12 : 6),
+    dpi,
+    docmode: opts.docmode || '',
     sources: srcs,
     out,
   };
