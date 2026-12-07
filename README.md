@@ -2,6 +2,9 @@
 
 局域网打印机接入 + 远程文件打印。装在 NAS 上，手机、电脑、平板在任何网络下都能把文件丢给家里的打印机。
 
+> 当前版本 **0.2.1**。本项目是原生（非 Docker）fnOS 应用，复用宿主机 CUPS。
+> 未上架应用市场：见文末「上架状态」，有两项需要开发者账号与二次开发才能满足的硬性条件。
+
 ## 能力概览
 
 - **打印效果预览**：用打印机的真实 PPD 跑 CUPS 的 `pdftopdf`，所见即所出（纸型、每张页数、单双面、方向、缩放全部体现），支持翻页、跳页、全屏、滚轮缩放、拖动平移。
@@ -375,3 +378,23 @@ curl "http://127.0.0.1:8099/api/state?token=$TOKEN"
 - 作业状态依赖轮询（首轮 1.5 秒，之后 3 秒），不是推送。
 - 服务重启会丢失内存中的跟踪器，启动时用 `reconcileJobs()` 向 CUPS 重新对齐状态。
 - 打印机离线时 CUPS 会把作业停在 `processing`，界面显示「打印中」并在黄色行给出 CUPS 的原始原因（如 `打印机暂时不存在或不可用。`）。这是 CUPS 的真实状态，打印机恢复后会自行继续。
+
+## 上架状态
+
+**当前未提交应用市场**，本地安装使用正常（`--nosign` 包，需在应用中心接受本地应用风险提示）。对照官方上架要求（文档 `docs/quick-started/publish-application.md` 与 `docs/faq.md`），还有三项：
+
+| 项目 | 现状 | 说明 |
+| --- | --- | --- |
+| 签名 | `--nosign` 自签证书 | 开发者中心只接受用本平台签发证书签名的包。自签证书 `subject == issuer`，上传解析阶段就会被拒 |
+| 运行身份 | `run-as = root` 生命周期脚本 | 官方明文：「配置 `run-as=root`，或 Web 服务、后台监听进程长期以 root 运行的应用不能上架」。本项目**常驻服务已经降权**（`cmd/main` 用 `runuser -u fnprint`），root 仅用于 `install_init`/`uninstall_init` 部署过滤器和 sudoers |
+| 架构 | `platform = all`，但只验证了 x86_64 | 官方要求填 `all` 时两种架构分别验证。依赖 `cups-filters`、`printer-driver-*` 均为 `amd64` 包；ARM 设备需自行验证 |
+
+要真正上架，需要：
+
+1. 在 [开发者中心](https://developer.fnnas.com/console) 申请开发者账号，上传 `developer.csr` 换签发证书，`fnpack cert import` 后 `fnpack build`。
+2. 把 `config/privilege` 改回 `run-as: package`，并把「装 CUPS 过滤器」这件事从生命周期脚本移走。可选方向：
+   - 完全不落地过滤器（只用 CUPS 自带驱动 + `everywhere`），放弃 apt 装厂商驱动；
+   - 或改成用户名下的 `cupsd` 实例（`/usr/sbin/cupsd -c ~/.cups/cupsd.conf`），自己管理 `ServerBin`，无需写 `/usr/lib/cups/filter`。
+3. 在 `arm64` 设备上跑一遍安装/打印验证，或把 `platform` 改成 `x86`。
+
+签名与私有证书不应入库：`.gitignore` 已排除 `certs/`、`*.key`、`*.crt`、`*.pem`。
