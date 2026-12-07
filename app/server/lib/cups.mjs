@@ -3,6 +3,7 @@
 // 驱动解析与错误信息，必要时回退到 CUPS-Add-Modify-Printer）。
 
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -345,8 +346,63 @@ export async function ppdOptions(name) {
   return out;
 }
 
+/**
+ * CUPS 的 printer-state-reasons 是粘性的：一次卡纸之后，即使打印机已经恢复、
+ * 测试页也打出来了，`media-jam-warning` 仍可能挂在队列上，直到有作业成功跑完
+ * 才清除。这时候界面一直显示"卡纸"，用户会以为打印机坏了。
+ *
+ * 所以只要设备本身能问出状态、并且它说自己是好的，就以设备为准，
+ * 把队列里的历史告警压掉。
+ */
+export function preferDeviceTruth(printer, device) {
+  if (!printer || !device || device.blocked) return printer;
+  const stale = (printer.stateReasons || []).filter((r) => {
+    const k = String(r).replace(/-(error|warning|report)$/, '');
+    return ['media-jam', 'jam', 'media-empty', 'media-needed', 'toner-empty', 'ink-empty',
+      'marker-supply-empty', 'cover-open', 'door-open', 'interlock-open', 'offline',
+      'shutdown', 'stopped-partly', 'timed-out'].includes(k);
+  });
+  if (!stale.length) return printer;
+  return {
+    ...printer,
+    stateReasons: (printer.stateReasons || []).filter((r) => !stale.includes(r)),
+    reasonText: (printer.reasonText || []).filter((t) => !describeReasons(stale).includes(t)),
+    staleReasons: stale,
+  };
+}
+
+/**
+ * 队列被后端失败停用后，如果设备其实已经恢复了，就自动把它恢复回来。
+ *
+ * CUPS 在 backend 返回 status 4 时会把队列 disable 并写一句
+ * "Rendering completed"（这句本身有误导性，它是 backend 的收尾消息）。
+ * 用户清完卡纸、打印机面板显示就绪之后，队列仍然是 disabled，
+ * 下次打印直接失败——需要有人点"恢复"。这件事可以自动做，但必须确认
+ * 设备真的好了，否则会把故障队列反复拉起。
+ */
+export async function autoRecover(printer) {
+  if (!printer || printer.state !== 'stopped') return { recovered: false };
+  const dev = await deviceStatus(printer.deviceUri).catch(() => null);
+  if (!dev || dev.blocked) return { recovered: false, device: dev };
+  try {
+    await run('/usr/sbin/cupsenable', [printer.name]);
+    await run('/usr/sbin/cupsaccept', [printer.name]);
+  } catch {
+    return { recovered: false, device: dev };
+  }
+  return { recovered: true, device: dev };
+}
+
 /** 新增或修改打印机：按候选驱动依次尝试，失败自动降级。 */
 export async function upsertPrinter({ name, deviceUri, model, localPpd, info, location, shared = true, options = {} }) {
+  // 先把失效的设备地址换掉，否则加进去也打不出来（详见 resolveDeviceUri 注释）。
+  // 校验失败不阻塞添加——用户可能就是离线接一台以后再用的打印机。
+  const resolved = await resolveDeviceUri(deviceUri).catch(() => ({ uri: deviceUri, changed: false }));
+  if (resolved.changed) {
+    deviceUri = resolved.uri;
+  }
+  const uriNote = resolved.changed ? `（${resolved.reason}）` : '';
+
   // localPpd：驱动库编译出的 PPD 绝对路径（由 drivers.mjs 解析）。
   // 走 `lpadmin -P` 直接用，不需要把 PPD 复制进 /usr/share/cups/model（那要 root）。
   if (localPpd) {
@@ -354,7 +410,7 @@ export async function upsertPrinter({ name, deviceUri, model, localPpd, info, lo
       throw new CupsError(`驱动 PPD 不存在：${localPpd}`, []);
     }
     const r = await addPrinter({ name, deviceUri, ppdPath: localPpd, info, location, shared, options });
-    if (r.ok) return { name, model: path.basename(localPpd), note: '驱动库 PPD' };
+    if (r.ok) return { name, model: path.basename(localPpd), deviceUri, note: `驱动库 PPD${uriNote}` };
     throw new CupsError(`添加打印机失败：${r.stderr}`, [r.stderr]);
   }
 
@@ -374,7 +430,7 @@ export async function upsertPrinter({ name, deviceUri, model, localPpd, info, lo
     const r = await addPrinter({ name, deviceUri, model: cand.model, info, location, shared, options });
     if (r.ok) {
       const label = cand.model || 'raw';
-      return { name, model: label, note: cand.note || '' };
+      return { name, model: label, deviceUri, note: `${cand.note || ''}${uriNote}` };
     }
     errors.push(`${cand.model || 'raw'}: ${r.stderr}`);
   }
@@ -517,24 +573,107 @@ async function probeDevice(deviceUri) {
  * 支持 ipp/ipps/http(s) 设备。socket/lpd 没有状态查询能力，返回 null。
  */
 export async function deviceStatus(deviceUri) {
-  if (!deviceUri || !/^(ipp|ipps|http|https):/i.test(deviceUri)) return null;
-  let u;
-  try { u = new URL(deviceUri); } catch { return null; }
-  const port = Number(u.port) || (u.protocol === 'ipps:' ? 443 : 631);
+  for (const target of statusTargets(deviceUri)) {
+    const st = await queryDevice(target);
+    if (st) return st;
+  }
+  return null;
+}
 
+/**
+ * 从 CUPS 里的 device-uri 推导出"能用 IPP 问状态"的地址列表。
+ *
+ * socket://、lpd:// 没有状态查询能力，但很多网络打印机的 9100 和 631 是同一个
+ * 设备：CUPS 为了可靠性用 socket://ip:9100 出图，我们仍然可以走 631 问状态。
+ * 不这么做的话，队列一旦改成 socket://（这是修复"IPP 路径失效"的正确做法），
+ * 设备故障就再也看不到了。
+ */
+function statusTargets(deviceUri) {
+  if (!deviceUri) return [];
+  const m = /^(socket|lpd):\/\/([^/:]+)(?::(\d+))?/i.exec(deviceUri);
+  if (m) {
+    return [
+      `ipp://${m[2]}/ipp/port1`,
+      `ipp://${m[2]}/`,
+    ];
+  }
+  if (!/^(ipp|ipps|http|https):/i.test(deviceUri)) return [];
+  let u;
+  try { u = new URL(deviceUri); } catch { return [] }
   // 设备上的 printer-uri 与 CUPS 里的 device-uri 不一定一致（Brother 会同时
   // 暴露 /duerqxesz5090、/ipp/duerqxesz5090、/ipp/port1 等多个入口），
-  // 逐个试，第一个答话的就用它。
-  const candidates = [deviceUri];
-  if (u.pathname && u.pathname !== '/') {
-    candidates.push(`${u.protocol}//${u.host}/`);
-    candidates.push(`${u.protocol}//${u.host}/ipp/port1`);
+  // 而且**这些入口会失效**：实测 /duerqxesz5090 曾返回
+  // server-error-internal-error（HTTP/1.0），而 /ipp/port1 正常。
+  // 所以按可靠度排序，逐个试。
+  const list = [
+    `${u.protocol}//${u.host}/ipp/port1`,
+    `${u.protocol}//${u.host}/`,
+  ];
+  if (u.pathname && u.pathname !== '/' && !/^\/ipp\/port1$/.test(u.pathname)) {
+    list.push(deviceUri);
+  }
+  return [...new Set(list)];
+}
+
+/**
+ * 验证一个 device-uri 是否真的能用来打印；不能则换成可用的等价地址。
+ *
+ * 为什么需要：打印机固件升级、恢复出厂、换网络之后，设备上原本的 IPP 入口
+ * 会失效——实测 Brother HL-2250DN 的 /duerqxesz5090 后来返回
+ * `server-error-internal-error`（HTTP/1.0 malformed），但 /ipp/port1 与根路径
+ * 都正常，9100 也照旧能收 PCL。CUPS 里留着旧地址，打印时 ipp 后端返回
+ * status 4，CUPS 只报一句"打印机配置不正确或打印机已不存在"，用户根本猜不到
+ * 是这个原因，而且重装、重加打印机还会再踩一次。
+ *
+ * 这里在**添加/更新打印机时**就检查：IPP 地址问不到 printer-state 就不再信任
+ * 它，按可靠性顺序找替代（socket:9100 最稳，因为它不做协议协商）。
+ */
+export async function resolveDeviceUri(deviceUri) {
+  if (!deviceUri) return { uri: deviceUri, changed: false };
+  const targets = statusTargets(deviceUri);
+  if (!targets.length) return { uri: deviceUri, changed: false };  // 非 IPP 类，原样返回
+
+  // 原地址能用就直接用，不要平白改配置。
+  if (await queryDevice(deviceUri)) return { uri: deviceUri, changed: false };
+
+  // 原地址问不动了：说明这个 IPP 入口已失效。按顺序试替代方案。
+  let host = '';
+  const m = /^(?:ipp|ipps|http|https|socket|lpd):\/\/([^/:]+)/i.exec(deviceUri);
+  if (m) host = m[1];
+
+  const alts = [];
+  if (host) {
+    alts.push(`socket://${host}:9100`);
+    alts.push(`ipp://${host}/ipp/port1`);
+    alts.push(`ipp://${host}/`);
   }
 
-  for (const uri of candidates) {
-    let res;
-    try {
-      res = await ippRequest({
+  for (const alt of alts) {
+    if (alt === deviceUri) continue;
+    if (/^(ipp|ipps|http|https):/i.test(alt)) {
+      if (await queryDevice(alt)) return { uri: alt, changed: true, reason: '原 IPP 入口无响应，已改用可用入口' };
+    } else if (host) {
+      // socket:// 没有协议可问，只能确认端口开着
+      const open = await new Promise((resolve) => {
+        const sock = net.connect({ host, port: 9100 }, () => { sock.destroy(); resolve(true); });
+        sock.setTimeout(2500, () => { sock.destroy(); resolve(false); });
+        sock.on('error', () => resolve(false));
+      });
+      if (open) return { uri: alt, changed: true, reason: '原 IPP 入口无响应，已改用 9100 端口直连' };
+    }
+  }
+  return { uri: deviceUri, changed: false, reason: '所有入口都无响应' };
+}
+
+/** 向单个地址发 Get-Printer-Attributes；拿不到有用信息就返回 null。 */
+async function queryDevice(uri) {
+  let u;
+  try { u = new URL(uri); } catch { return null; }
+  const port = Number(u.port) || (u.protocol === 'ipps:' ? 443 : 631);
+
+  let res;
+  try {
+    res = await ippRequest({
         host: u.hostname,
         port,
         path: new URL(uri).pathname || '/',
@@ -551,30 +690,31 @@ export async function deviceStatus(deviceUri) {
             ], true],
           ],
         }],
-        timeout: 5000,
-      });
-    } catch {
-      continue;
-    }
-    if (!res || res.statusCode >= 0x0400) continue;
-
-    const stateCode = first(res, 'printer-state');
-    const reasons = all(res, 'printer-state-reasons').map(String);
-    const accepting = first(res, 'printer-is-accepting-jobs');
-    const sayable = describeReasons(reasons).filter((t) => !STATE_ECHO.includes(t));
-    return {
-      uri,
-      state: PRINTER_STATE[stateCode] || 'unknown',
-      reasons,
-      reasonText: sayable,
-      message: String(first(res, 'printer-state-message') || ''),
-      accepting: accepting === true,
-      makeModel: String(first(res, 'printer-make-and-model') || ''),
-      // 硬件自报不可接单，或者报了明确的故障原因 → 现在打不了
-      blocked: accepting === false || sayable.length > 0,
-    };
+      timeout: 5000,
+    });
+  } catch {
+    return null;
   }
-  return null;
+  // 设备没给出 printer-state 就说明这个入口不是真的 IPP 服务（Brother 有些
+  // 路径会回 successful-ok 但只有 charset/language 两个属性）。
+  if (!res || res.statusCode >= 0x0400) return null;
+  if (first(res, 'printer-state') === undefined) return null;
+
+  const stateCode = first(res, 'printer-state');
+  const reasons = all(res, 'printer-state-reasons').map(String);
+  const accepting = first(res, 'printer-is-accepting-jobs');
+  const sayable = describeReasons(reasons).filter((t) => !STATE_ECHO.includes(t));
+  return {
+    uri,
+    state: PRINTER_STATE[stateCode] || 'unknown',
+    reasons,
+    reasonText: sayable,
+    message: String(first(res, 'printer-state-message') || ''),
+    accepting: accepting === true,
+    makeModel: String(first(res, 'printer-make-and-model') || ''),
+    // 硬件自报不可接单，或者报了明确的故障原因 → 现在打不了
+    blocked: accepting === false || sayable.length > 0,
+  };
 }
 
 

@@ -1,5 +1,5 @@
 appname                    = fnprint
-version                    = 0.2.3
+version                    = 0.2.4
 display_name               = 打印中心
 desc                       = 局域网打印机接入与远程文件打印。通过飞牛统一网关（局域网、fnConnect 远程、公网反向代理）或可选的令牌直连端口，上传或拉取文件后按打印机能力设置纸张、双面、份数、每张页数、页码范围、缩放、方向等参数打印。支持队列管理、任务历史与共享目录投递。
 source                     = thirdparty
@@ -16,4 +16,4 @@ desktop_applaunchname      = fnprint.main
 ctl_stop                   = true
 checkport                  = false
 disable_authorization_path = false
-changelog                  = 0.2.3：打印前直接向设备查询真实状态，卡纸、缺纸、盖板未关等故障给出明确提示而不是「打印机配置不正确」；打印机卡片显示设备侧故障原因与停机状态；IPP 协议版本默认改为 1.1，兼容只支持 1.1 的打印机嵌入式 IPP 服务。
+changelog                  = 0.2.4：添加打印机时校验设备地址，失效的 IPP 入口自动切换为可用入口（如 9100 直连），避免加进去就打不出来；队列被后端失败停用后，若设备已恢复则自动重新启用，无需手工点恢复；设备状态优先于 CUPS 队列的历史告警，卡纸清掉后不再一直显示卡纸；socket:// 设备也能查询设备状态。

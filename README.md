@@ -542,6 +542,95 @@ export function encodeRequest({ operationId, requestId = 1, groups, version = [1
 > 串行探测把接口拖慢（每台最多 5 秒超时）。
 
 
+### 「配置不正确」的三个真实分支（0.2.4 修完）
+
+用户实测遇到同一句报错，背后是**三个互相独立**的原因。0.2.3 只解决了第一个。
+
+**分支一：设备在报故障（0.2.3 已修）**
+
+`printer-state-reasons = media-jam` / `JAM REAR`。见上一节。
+
+**分支二：设备上的 IPP 入口失效了，但 CUPS 里还留着旧地址**
+
+这是最坑的一个。同一台 Brother HL-2250DN，`printer-uri-supported` 明明列着
+`/duerqxesz5090`，但实际请求它返回：
+
+```
+status-code = server-error-internal-error (No request sent.)
+Bad HTTP version (1.0)
+```
+
+而 `/ipp/port1` 和根路径 `/` 都正常，9100 也照旧能收 PCL。设备固件升级、恢复出厂、
+换网络之后都可能出现这种"旧入口悄悄坏掉"的情况。CUPS 里留着旧地址，ipp 后端就
+永远返回 status 4，用户看到的就是"打印机配置不正确或打印机已不存在"，而且
+**重装、重新添加打印机还会再踩一次**。
+
+0.2.4 在添加打印机时就校验：
+
+```js
+export async function resolveDeviceUri(deviceUri) {
+  const targets = statusTargets(deviceUri);
+  if (!targets.length) return { uri: deviceUri, changed: false };
+  if (await queryDevice(deviceUri)) return { uri: deviceUri, changed: false };  // 能用就不动
+  // 原地址问不动 → 按 socket:9100 → /ipp/port1 → 根路径 顺序找替代
+  …
+  if (open) return { uri: `socket://${host}:9100`, changed: true, reason: '原 IPP 入口无响应，已改用 9100 端口直连' };
+}
+```
+
+`upsertPrinter()` 一进来就调它，并把 `deviceUri` 换成可用的那个。
+实测：用失效的 `ipp://192.168.2.7:631/duerqxesz5090` 添加，实际落地为
+`socket://192.168.2.7:9100`，`note` 里写明原因，作业能正常出纸。
+
+> 校验失败不阻塞添加——用户可能就是要先接入一台暂时离线的打印机。
+
+**分支三：CUPS 的 state-reasons 是粘性的**
+
+一次卡纸之后，即使打印机已经恢复、测试页都打出来了，`media-jam-warning` 仍可能
+挂在队列上，直到有作业成功跑完才清除。用户看到"还显示卡纸"，会以为打印机坏了。
+
+两层处理：
+
+```js
+// 1. 设备状态优先：设备说自己是好的，就把队列里的历史告警压掉
+export function preferDeviceTruth(printer, device) {
+  if (!device || device.blocked) return printer;
+  const stale = …;  // media-jam / media-empty / cover-open / offline …
+  return { ...printer, stateReasons: …, reasonText: …, staleReasons: stale };
+}
+
+// 2. 队列被后端停用但设备已恢复 → 自动重新启用
+export async function autoRecover(printer) {
+  if (printer.state !== 'stopped') return { recovered: false };
+  const dev = await deviceStatus(printer.deviceUri).catch(() => null);
+  if (!dev || dev.blocked) return { recovered: false, device: dev };   // 设备没好就不拉
+  await run('/usr/sbin/cupsenable', [printer.name]);
+  await run('/usr/sbin/cupsaccept', [printer.name]);
+  return { recovered: true, device: dev };
+}
+```
+
+`autoRecover()` 挂在两处：
+
+- `GET /api/state`：只对**当前默认打印机**做，避免多台设备串行探测拖慢接口
+- `POST /api/print`：对**任意**打印机做，因为用户可能直接往非默认队列提交
+
+两处都要求"设备确实不 blocked"才恢复，否则会把卡纸中的队列反复拉起。
+
+**顺带解决的：socket:// 也能查状态**
+
+修分支二会把队列改成 `socket://ip:9100`，而 socket 没有状态查询能力，
+设备故障就又看不到了。所以 `statusTargets()` 对 socket/lpd 地址反推 IPP 入口：
+
+```js
+if (m) return [`ipp://${m[2]}/ipp/port1`, `ipp://${m[2]}/`];
+```
+
+9100 和 631 通常是同一台设备，CUPS 用 socket 出图是为了可靠（不做协议协商），
+查状态走 631 完全没问题。实测 `deviceStatus('socket://192.168.2.7:9100')` 能返回
+`{state:'idle', message:'Online', accepting:true, blocked:false}`。
+
+
 ## 已知限制
 
 - **不自己改文件权限**。想打印 NAS 上的文件，必须先在应用设置里授权目录；应用不会也不能绕过这一步。

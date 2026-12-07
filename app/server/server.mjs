@@ -24,7 +24,7 @@ const SOCKET_PATH = process.env.SOCKET_PATH || path.join(process.env.TRIM_APPDES
 const DIRECT_PORT = Number(process.env.FNPRINT_DIRECT_PORT || 0);
 const MAX_UPLOAD = Number(process.env.FNPRINT_MAX_UPLOAD || 4 * 1024 * 1024 * 1024);
 
-const VERSION = '0.2.3';
+const VERSION = '0.2.4';
 
 /** 终态：这些状态下的作业不可能再被取消/暂停/恢复。 */
 const TERMINAL_STATUS = ['completed', 'canceled', 'failed'];
@@ -394,12 +394,27 @@ async function handleApi(req, res, url, auth) {
     // 只对当前默认打印机查，避免 N 台设备串行探测把接口拖慢。
     const probeTarget = list.find((x) => x.name === (cfg.defaultPrinter || list[0]?.name));
     if (probeTarget) {
-      const dev = await cups.deviceStatus(probeTarget.deviceUri).catch(() => null);
+      let dev = await cups.deviceStatus(probeTarget.deviceUri).catch(() => null);
+      // 队列被后端失败停用、但设备其实已经好了 → 自动恢复，省掉用户去点"恢复"。
+      if (dev && !dev.blocked && probeTarget.state === 'stopped') {
+        const rec = await cups.autoRecover(probeTarget).catch(() => null);
+        if (rec?.recovered) {
+          log(`打印机 ${probeTarget.name} 设备已恢复，队列已自动启用`);
+          const fresh = await cups.getPrinter(probeTarget.name).catch(() => null);
+          if (fresh) Object.assign(probeTarget, fresh);
+          dev = rec.device;
+        }
+      }
       if (dev) {
         probeTarget.device = dev;
+        if (dev.message) probeTarget.deviceMessage = dev.message;
+        // 用设备真值覆盖队列里的历史告警（CUPS 的 state-reasons 会粘住）。
+        const cleaned = cups.preferDeviceTruth(probeTarget, dev);
+        Object.assign(probeTarget, cleaned);
+        probeTarget.device = dev;
+        if (dev.message) probeTarget.deviceMessage = dev.message;
         if (dev.blocked) {
           probeTarget.reasonText = dev.reasonText.length ? dev.reasonText : probeTarget.reasonText;
-          if (dev.message) probeTarget.deviceMessage = dev.message;
         }
       }
     }
@@ -835,7 +850,20 @@ async function handleApi(req, res, url, auth) {
     if (!printer) return fail(res, 404, `打印机 ${printerName} 不存在`);
     // 卡纸/缺纸/盖板开这类故障会让设备自己停收作业。直接说"配置不正确"
     // 会把人引向错误方向，这里按 printer-state-reasons 给出真实原因。
-    const blocker = cups.printerBlocker(printer);
+    let blocker = cups.printerBlocker(printer);
+    if (blocker.blocked && printer.state === 'stopped') {
+      // 队列被后端停用了，但设备可能早就恢复（卡纸已清、面板显示就绪）。
+      // 先试着自动恢复一次，再判断要不要拦。
+      const rec = await cups.autoRecover(printer).catch(() => null);
+      if (rec?.recovered) {
+        log(`打印前检测到 ${printer.name} 设备已恢复，队列已自动启用`);
+        const fresh = await cups.getPrinter(printerName).catch(() => null);
+        if (fresh) {
+          Object.assign(printer, fresh);
+          blocker = cups.printerBlocker(printer);
+        }
+      }
+    }
     if (blocker.blocked) {
       return fail(res, 409, blocker.title, { detail: blocker.detail, reasons: printer.stateReasons || [] });
     }
