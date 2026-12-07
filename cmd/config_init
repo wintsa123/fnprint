@@ -1,0 +1,5 @@
+#!/bin/bash
+# 配置变更前：当前配置全部在应用界面内维护，此处仅做目录兜底。
+set -u
+mkdir -p "${TRIM_PKGVAR}/data/files" "${TRIM_PKGVAR}/data/tmp" "${TRIM_PKGVAR}/data/archive" 2>/dev/null
+exit 0

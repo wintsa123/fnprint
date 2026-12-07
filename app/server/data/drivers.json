@@ -1,0 +1,271 @@
+{
+  "version": 1,
+  "updated": "2026-12-07",
+  "note": "驱动清单。可在设置页填写自定义清单地址覆盖本文件；清单里的 pkg 必须来自 apt 源，安装时通过 sudo helper 用 apt-get 正式装包。",
+  "sources": [
+    {
+      "id": "debian",
+      "name": "Debian 官方源（本机 apt 配置）",
+      "kind": "apt"
+    }
+  ],
+  "drivers": [
+    {
+      "id": "brlaser",
+      "name": "Brother 激光打印机（brlaser）",
+      "vendor": "Brother",
+      "pkg": "printer-driver-brlaser",
+      "version": "6-3",
+      "size": 21640,
+      "summary": "开源 Brother 激光驱动，覆盖 HL / DCP / MFC 主流机型，输出 PJL+HBP 光栅",
+      "match": [
+        "brother",
+        "hl-",
+        "hl_l",
+        "dcp-",
+        "dcp_l",
+        "mfc-",
+        "mfc_l",
+        "hbp"
+      ],
+      "models": [
+        "HL-1110",
+        "HL-1200",
+        "HL-2030 series",
+        "HL-2140 series",
+        "HL-2220 series",
+        "HL-2270DW series",
+        "HL-5030 series",
+        "HL-L2300D",
+        "HL-L2320D",
+        "HL-L2340D",
+        "HL-L2360D",
+        "DCP-1510",
+        "DCP-1600 series",
+        "DCP-7030",
+        "DCP-7040",
+        "DCP-7055",
+        "DCP-7055W",
+        "DCP-7060D",
+        "DCP-7065DN",
+        "DCP-7080",
+        "DCP-7080D",
+        "DCP-L2500D",
+        "DCP-L2520D",
+        "DCP-L2540DW",
+        "MFC-1910W",
+        "MFC-7240",
+        "MFC-7360N",
+        "MFC-7365DN",
+        "MFC-L2710DW series"
+      ],
+      "drvFiles": [
+        "brlaser.drv"
+      ]
+    },
+    {
+      "id": "gutenprint",
+      "name": "Gutenprint 通用驱动",
+      "vendor": "通用",
+      "pkg": "printer-driver-gutenprint",
+      "version": "5.3.4",
+      "size": 560092,
+      "summary": "覆盖 5000+ 机型的通用驱动集，喷墨与激光都有，质量档位丰富",
+      "match": [
+        "canon",
+        "epson",
+        "brother",
+        "hp",
+        "lexmark",
+        "oki",
+        "ricoh",
+        "sharp",
+        "sony",
+        "stylus",
+        "pixma",
+        "deskjet"
+      ],
+      "models": [
+        "通用（按 PPD 列表选择）"
+      ],
+      "driverName": "gutenprint",
+      "caveat": "需要系统库 libgutenprint9，apt 会一并装上"
+    },
+    {
+      "id": "escpr",
+      "name": "Epson ESC/P-R 驱动",
+      "vendor": "Epson",
+      "pkg": "printer-driver-escpr",
+      "version": "1.7.17",
+      "size": 307312,
+      "summary": "爱普生喷墨专用驱动，比通用驱动打印质量更高、色彩更准",
+      "match": [
+        "epson",
+        "l3",
+        "l4",
+        "l5",
+        "l6",
+        "xp-",
+        "wf-",
+        "et-",
+        "stylus",
+        "expression",
+        "workforce"
+      ],
+      "models": [
+        "L 系列",
+        "XP 系列",
+        "WF 系列",
+        "ET 系列",
+        "Stylus 系列",
+        "Expression 系列",
+        "WorkForce 系列"
+      ],
+      "driverName": "escpr"
+    },
+    {
+      "id": "hpcups",
+      "name": "HP CUPS 驱动（hpcups）",
+      "vendor": "HP",
+      "pkg": "printer-driver-hpcups",
+      "version": "3.22.10",
+      "size": 273440,
+      "summary": "惠普官方开源驱动，覆盖 LaserJet / OfficeJet / DeskJet 绝大多数机型",
+      "match": [
+        "hp",
+        "laserjet",
+        "officejet",
+        "deskjet",
+        "designjet",
+        "photosmart",
+        "envy",
+        "officejet pro"
+      ],
+      "models": [
+        "LaserJet 系列",
+        "OfficeJet 系列",
+        "DeskJet 系列",
+        "DesignJet 系列",
+        "PhotoSmart 系列",
+        "ENVY 系列"
+      ],
+      "drvFiles": [
+        "hpijs.drv",
+        "hpcups.drv"
+      ]
+    },
+    {
+      "id": "splix",
+      "name": "Samsung / Xerox SPL2 驱动",
+      "vendor": "Samsung / Xerox",
+      "pkg": "printer-driver-splix",
+      "version": "2.0.0",
+      "size": 44140,
+      "summary": "三星与施乐 SPL2 协议机型专用（多数 2010 年前的 Samsung ML/CLX、Xerox Phaser）",
+      "match": [
+        "samsung",
+        "xerox",
+        "ml-",
+        "clx-",
+        "scx-",
+        "phaser",
+        "workcentre"
+      ],
+      "models": [
+        "Samsung ML 系列",
+        "Samsung CLX 系列",
+        "Samsung SCX 系列",
+        "Xerox Phaser 系列",
+        "Xerox WorkCentre 系列"
+      ],
+      "drvFiles": [
+        "splix.drv",
+        "samsung.drv",
+        "xerox.drv"
+      ]
+    },
+    {
+      "id": "foo2zjs",
+      "name": "foo2zjs（ZJS / PCL 主机型）",
+      "vendor": "通用",
+      "pkg": "printer-driver-foo2zjs",
+      "version": "20200505",
+      "size": 162108,
+      "summary": "覆盖 HP / Minolta / Konica / Kyocera 等依赖主机渲染的廉价激光机",
+      "match": [
+        "minolta",
+        "konica",
+        "kyocera",
+        "hp laserjet 10",
+        "pcl",
+        "zjs",
+        "laserjet 1020"
+      ],
+      "models": [
+        "HP LaserJet 1000/1018/1020 系列",
+        "Minolta 系列",
+        "Konica 系列",
+        "Kyocera 系列"
+      ],
+      "drvFiles": [],
+      "caveat": "无 PPD，需配合通用 PCL 或厂商 drv"
+    },
+    {
+      "id": "oki",
+      "name": "OKI 驱动",
+      "vendor": "OKI",
+      "pkg": "printer-driver-oki",
+      "version": "1.0.1",
+      "size": 18600,
+      "summary": "OKI 针式与激光机型驱动",
+      "match": [
+        "oki",
+        "microline",
+        "ml5"
+      ],
+      "models": [
+        "Microline 系列",
+        "OKI 激光系列"
+      ],
+      "drvFiles": []
+    },
+    {
+      "id": "cjet",
+      "name": "Canon CAPT 驱动（cjet）",
+      "vendor": "Canon",
+      "pkg": "printer-driver-cjet",
+      "version": "0.8.9",
+      "size": 28200,
+      "summary": "佳能 CAPT 协议激光机（LBP 系列老机型）",
+      "match": [
+        "canon",
+        "lbp",
+        "capt"
+      ],
+      "models": [
+        "Canon LBP 系列"
+      ],
+      "drvFiles": []
+    }
+  ],
+  "generics": [
+    {
+      "id": "generpcl",
+      "name": "Generic PCL Laser（通用 PCL）",
+      "model": "drv:///sample.drv/generpcl.ppd",
+      "summary": "多数 HP / 兄弟 / 联想激光机可用，内置在 CUPS 中，不需下载"
+    },
+    {
+      "id": "generic-ps",
+      "name": "Generic PostScript",
+      "model": "drv:///sample.drv/generic.ppd",
+      "summary": "支持 PostScript 的机型，内置，不需下载"
+    },
+    {
+      "id": "pwgrast",
+      "name": "PWG Raster / IPP Everywhere",
+      "model": "drv:///cupsfilters.drv/pwgrast.ppd",
+      "summary": "支持 IPP 2.0 的现代机型，内置，不需下载"
+    }
+  ]
+}

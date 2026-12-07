@@ -1,0 +1,77 @@
+#!/bin/bash
+# 安装完成回调（以 root 运行）。
+#
+# 时序注意：install_init 在 app.tgz 解包**之前**执行，那时
+# ${TRIM_APPDEST}/server/helper/ 还不存在，所以特权助手的部署必须放在这里。
+# 曾经把部署写在 install_init 里，结果是「未找到驱动 helper 源文件」，
+# 但 sudoers 照样写入成功——留下一条指向不存在文件的授权，联网装驱动静默失效。
+set -u
+
+CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="${TRIM_APPDEST:-$(dirname "$CMD_DIR")}"
+VAR_DIR="${TRIM_PKGVAR:?TRIM_PKGVAR 未设置}"
+LOG_FILE="${VAR_DIR}/fnprint.log"
+
+RUN_USER="${TRIM_USERNAME:-fnprint}"
+HELPER_SRC="${APP_DIR}/server/helper/fnprint-driver-helper"
+HELPER_DST="/usr/local/lib/fnprint/fnprint-driver-helper"
+SUDOERS_FILE="/etc/sudoers.d/fnprint-driver"
+
+note() {
+    echo "$(date '+%F %T') [install] $1" >> "$LOG_FILE" 2>/dev/null
+    echo "$1"
+}
+
+echo "$(date '+%F %T') [install] 安装完成 version=${TRIM_APPVER:-unknown}" >> "$LOG_FILE" 2>/dev/null
+
+if [ -n "${TRIM_DATA_SHARE_PATHS:-}" ]; then
+    note "共享目录 ${TRIM_DATA_SHARE_PATHS}"
+fi
+
+# ---- 数据目录属主兜底 ----
+# 系统重建 @appdata/fnprint 时属主会是 root，常驻服务以包用户运行会写不进
+# config.json（EACCES: ... config.json.XXXX.tmp）。这里统一纠正一次。
+if id "$RUN_USER" >/dev/null 2>&1; then
+    chown -R "${RUN_USER}:${RUN_USER}" "${VAR_DIR}" 2>/dev/null || true
+    chmod 0750 "${VAR_DIR}" 2>/dev/null || true
+    mkdir -p "${VAR_DIR}/data/files" "${VAR_DIR}/data/tmp" "${VAR_DIR}/data/archive" "${VAR_DIR}/data/drivers" 2>/dev/null
+    chown -R "${RUN_USER}:${RUN_USER}" "${VAR_DIR}/data" 2>/dev/null || true
+    note "数据目录属主已设为 ${RUN_USER}"
+fi
+
+# ---- 驱动助手 ----
+helper_ok=0
+if [ -f "$HELPER_SRC" ]; then
+    mkdir -p "$(dirname "$HELPER_DST")"
+    if install -o root -g root -m 0755 "$HELPER_SRC" "$HELPER_DST"; then
+        helper_ok=1
+        note "驱动助手已部署：${HELPER_DST}"
+    else
+        note "驱动助手部署失败（联网安装驱动将不可用）"
+    fi
+else
+    note "未找到驱动助手源文件：${HELPER_SRC}（联网安装驱动将不可用）"
+fi
+
+# ---- sudoers 白名单 ----
+# 只有 helper 真的部署成功了才写授权，避免留下指向空文件的 sudoers 条目。
+if [ "$helper_ok" = "1" ] && id "$RUN_USER" >/dev/null 2>&1; then
+    tmp_sudoers="$(mktemp)"
+    cat > "$tmp_sudoers" <<EOF
+# 打印中心（fnprint）：仅允许运行驱动安装助手（安装/卸载 printer-driver-* 包）
+Cmnd_Alias FNPRINT_DRIVER = ${HELPER_DST}
+${RUN_USER} ALL=(root) NOPASSWD: FNPRINT_DRIVER
+EOF
+    if visudo -cf "$tmp_sudoers" >/dev/null 2>&1; then
+        install -o root -g root -m 0440 "$tmp_sudoers" "$SUDOERS_FILE"
+        note "sudoers 白名单已写入：${SUDOERS_FILE}"
+    else
+        note "sudoers 语法校验失败，未写入（联网安装驱动将不可用）"
+    fi
+    rm -f "$tmp_sudoers"
+fi
+
+if [ -x "${CMD_DIR}/main" ]; then
+    "${CMD_DIR}/main" start >> "$LOG_FILE" 2>&1 || true
+fi
+exit 0

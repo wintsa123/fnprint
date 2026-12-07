@@ -1,0 +1,53 @@
+#!/bin/bash
+# 安装前初始化（以 root 运行）。
+#
+# 时序要点：这个脚本在 app.tgz 解包**之前**执行，此时 ${TRIM_APPDEST}
+# 下的 server/ 还不存在，所以这里只做「不依赖包内文件」的准备工作：
+# 建数据目录、检查系统依赖。特权助手与 sudoers 的部署放到 install_callback。
+set -u
+
+VAR_DIR="${TRIM_PKGVAR:?TRIM_PKGVAR 未设置}"
+LOG_FILE="${VAR_DIR}/fnprint.log"
+
+RUN_USER="${TRIM_USERNAME:-fnprint}"
+
+note() {
+    echo "$(date '+%F %T') [install] $1" >> "$LOG_FILE" 2>/dev/null
+    echo "$1"
+}
+
+mkdir -p "${VAR_DIR}" 2>/dev/null
+chmod 0755 "${VAR_DIR}" 2>/dev/null
+
+# ---- 数据目录 ----
+mkdir -p "${VAR_DIR}/data/files" "${VAR_DIR}/data/tmp" "${VAR_DIR}/data/archive" \
+         "${VAR_DIR}/data/drivers" 2>/dev/null
+if id "$RUN_USER" >/dev/null 2>&1; then
+    chown -R "${RUN_USER}:${RUN_USER}" "${VAR_DIR}/data" 2>/dev/null
+    note "数据目录已就绪，属主 ${RUN_USER}"
+fi
+
+# ---- 环境依赖检查 ----
+if ! command -v lp >/dev/null 2>&1 || ! command -v lpadmin >/dev/null 2>&1; then
+    note '未检测到 CUPS 命令行工具，打印功能需要 cups-client。'
+fi
+
+if [ ! -S /run/cups/cups.sock ] && ! command -v cupsd >/dev/null 2>&1; then
+    note '未检测到 CUPS 服务，请确认系统打印服务可用。'
+fi
+
+if command -v node >/dev/null 2>&1 || [ -x /var/apps/nodejs_v22/target/bin/node ]; then
+    note 'Node.js 运行环境可用。'
+else
+    note '未检测到 Node.js v22，应用依赖 nodejs_v22。'
+fi
+
+# ---- 清理历史遗留 ----
+# 旧版本曾把 fnp- 前缀的 filter 手工写进 CUPS 目录；驱动统一走 apt 之后
+# 这些文件不再需要，留着只会让 CUPS 报「filter 不可用」。
+for f in /usr/lib/cups/filter/fnp-*; do
+    [ -e "$f" ] || continue
+    rm -f "$f" && note "已清理遗留 filter $(basename "$f")"
+done
+
+exit 0

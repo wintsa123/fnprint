@@ -1,0 +1,58 @@
+#!/bin/bash
+# 升级后：重新部署特权助手（版本可能更新了 helper 脚本），然后重启服务。
+#
+# 升级会替换 /vol1/@appcenter/fnprint 下的文件，但 /usr/local/lib/fnprint 与
+# /etc/sudoers.d 里的东西不在应用目录内，需要在这里重放一次，否则新版本
+# 的 helper 逻辑不会生效。
+set -u
+
+CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="${TRIM_APPDEST:-$(dirname "$CMD_DIR")}"
+LOG_FILE="${TRIM_PKGVAR}/fnprint.log"
+
+RUN_USER="${TRIM_USERNAME:-fnprint}"
+HELPER_SRC="${APP_DIR}/server/helper/fnprint-driver-helper"
+HELPER_DST="/usr/local/lib/fnprint/fnprint-driver-helper"
+SUDOERS_FILE="/etc/sudoers.d/fnprint-driver"
+
+note() {
+    echo "$(date '+%F %T') [upgrade] $1" >> "$LOG_FILE" 2>/dev/null
+    echo "$1"
+}
+
+mkdir -p "${TRIM_PKGVAR}/data/files" "${TRIM_PKGVAR}/data/tmp" "${TRIM_PKGVAR}/data/archive" \
+         "${TRIM_PKGVAR}/data/drivers" 2>/dev/null
+if id "$RUN_USER" >/dev/null 2>&1; then
+    chown -R "${RUN_USER}:${RUN_USER}" "${TRIM_PKGVAR}/data" 2>/dev/null
+fi
+
+# ---- 驱动助手（升级可能更新了脚本内容）----
+if [ -f "$HELPER_SRC" ]; then
+    mkdir -p "$(dirname "$HELPER_DST")"
+    if install -o root -g root -m 0755 "$HELPER_SRC" "$HELPER_DST"; then
+        note "驱动助手已更新：${HELPER_DST}"
+    else
+        note "驱动助手更新失败"
+    fi
+fi
+
+# ---- sudoers 白名单（缺失或被改名时补回）----
+if [ -x "$HELPER_DST" ] && id "$RUN_USER" >/dev/null 2>&1; then
+    tmp_sudoers="$(mktemp)"
+    cat > "$tmp_sudoers" <<EOF
+# 打印中心（fnprint）：仅允许运行驱动 filter 安装助手
+Cmnd_Alias FNPRINT_DRIVER = ${HELPER_DST}
+${RUN_USER} ALL=(root) NOPASSWD: FNPRINT_DRIVER
+EOF
+    if visudo -cf "$tmp_sudoers" >/dev/null 2>&1; then
+        install -o root -g root -m 0440 "$tmp_sudoers" "$SUDOERS_FILE"
+    else
+        note "sudoers 语法校验失败，保持原状"
+    fi
+    rm -f "$tmp_sudoers"
+fi
+
+"${CMD_DIR}/main" start >> "$LOG_FILE" 2>&1 || true
+
+echo "$(date '+%F %T') [upgrade] 升级完成 ${TRIM_APPVER:-?}" >> "$LOG_FILE" 2>/dev/null
+exit 0

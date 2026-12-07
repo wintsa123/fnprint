@@ -1,0 +1,12 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "fnprint/inbox"
+      },
+      {
+        "name": "fnprint/archive"
+      }
+    ]
+  }
+}

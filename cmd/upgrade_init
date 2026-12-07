@@ -1,0 +1,16 @@
+#!/bin/bash
+# 升级前：停服务，备份配置与历史。
+set -u
+
+CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_FILE="${TRIM_PKGVAR}/fnprint.log"
+
+echo "$(date '+%F %T') [upgrade] 开始升级 ${TRIM_OLD_APPVER:-?} -> ${TRIM_APPVER:-?}" >> "$LOG_FILE" 2>/dev/null
+
+"${CMD_DIR}/main" stop >/dev/null 2>&1 || true
+
+if [ -d "${TRIM_PKGVAR}/data" ]; then
+    mkdir -p "${TRIM_PKGVAR}/backup"
+    tar -czf "${TRIM_PKGVAR}/backup/data-${TRIM_OLD_APPVER:-old}.tgz" -C "${TRIM_PKGVAR}" data 2>/dev/null || true
+fi
+exit 0

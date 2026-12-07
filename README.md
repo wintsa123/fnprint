@@ -1,0 +1,377 @@
+# 打印中心（fnprint）— 飞牛 fnOS 应用
+
+局域网打印机接入 + 远程文件打印。装在 NAS 上，手机、电脑、平板在任何网络下都能把文件丢给家里的打印机。
+
+## 能力概览
+
+- **打印效果预览**：用打印机的真实 PPD 跑 CUPS 的 `pdftopdf`，所见即所出（纸型、每张页数、单双面、方向、缩放全部体现），支持翻页、跳页、全屏、滚轮缩放、拖动平移。
+- **从 NAS 打开文件**：浏览用户在系统里授权的目录，直接挑选 NAS 上的文件打印，不必先下载再上传。
+- **参数随打印机走**：不支持的选项自动隐藏（那台只有单面的机器不会给你一个双面下拉），面板可一键折叠。
+
+| 能力 | 说明 |
+| --- | --- |
+| 打印机接入 | 扫描局域网（DNS-SD / mDNS）自动发现，列表里逐台「添加」；也可手填设备地址 |
+| 驱动管理 | 按厂商/型号推荐并按需联网安装驱动包（走 apt），也可用内置通用驱动；已接入打印机可原地换驱动 |
+| 文件来源 | 本地上传（拖放 / 「浏览本地文件」）、从 NAS 打开（系统授权目录）、公网或内网 URL 拉取、Samba/FTP 共享目录投递 |
+| 文件类型 | PDF、PostScript、Word/Excel/PPT（含 doc/docx/xls/xlsx/ppt/pptx/odt/ods/odp/rtf/wps/et/dps）、HTML、纯文本/CSV/Markdown、图片（jpg/png/gif/bmp/webp/tif/heic） |
+| 打印参数 | 纸张、单双面、份数、每张页数、方向、缩放、色彩、质量、页码范围、进纸盒、纸张类型、出纸口、作业名、封面页 |
+| 队列 | 实时进度、取消、暂停、恢复、失败重打、历史记录（最近 500 条） |
+| 预览 | 打印效果 / 原样切换、翻页与页码跳转、全屏、滚轮缩放（鼠标锚点）、拖动平移、双击还原 |
+| 访问方式 | ① 飞牛统一网关（局域网 / fnConnect 远程）② 可选的令牌直连端口（局域网 / 公网反代） |
+
+## 访问路径
+
+### 一、统一网关（默认，推荐）
+
+应用中心点开「打印中心」即可，或者直接访问：
+
+```
+http://<NAS-IP>/app/fnprint/
+```
+
+走飞牛系统登录态，经 `fnConnect` 在外网同样可用。网关会把 `X-Trim-Userid` / `X-Trim-Isadmin` / `X-Trim-Username` 转发给应用，应用自己再做一层业务鉴权（非管理员不能改打印机、改配置）。
+
+### 二、令牌直连端口（可选）
+
+用途：手机浏览器书签、脚本、iOS 快捷指令、打印机直连抓取等不走网关的场景。
+
+在「设置 → 直连访问」启用后：
+
+```
+http://<NAS-IP>:8099/?token=<访问令牌>
+```
+
+- 首次打开会把令牌写进 Cookie（`fnprint_token`，HttpOnly，30 天），之后免输入。
+- 令牌 32 位 hex，可在设置页重置；「显示完整令牌」仅管理员可用。
+- 勾掉「允许局域网/公网访问」后只监听 `127.0.0.1`，适合前置 Nginx/Caddy 反代。
+- 公网暴露请自行配 HTTPS 反代，并保持 `allowLan` 打开。
+
+## 驱动是怎么装的（重要）
+
+「扫描 → 添加 → 自动装驱动」这条路走的是 **apt 正式安装**，不是把文件拷进 CUPS 目录。原因值得记下来，因为另一条路看起来能通，实际必坏：
+
+| 手工拷贝二进制 | apt 安装 |
+| --- | --- |
+| filter 依赖同包内的 `.so`（如 `libescpr.so.1`）和 CUPS 的 `libcupsimage.so.2`，单拷二进制 → `error while loading shared libraries` | dpkg 自动处理依赖 |
+| 手工把 PPD 放到任意目录 → `lpinfo -m` 看不到，或 CUPS 报「filter 不可用」 | 包内 `ppd-updater` 触发 CUPS 生成 PPD，`lpinfo -m` 立刻可见 |
+| `*cupsFilter` 写绝对路径 → `execv failed: Permission denied` / `Unable to start filter` | `*cupsFilter` 引用裸名，CUPS 从 `FilterPath` 正常启动 |
+
+`/etc/cups/cups-files.conf` 里给 `FilterPath` 追加自定义目录会让 cupsd 直接启动失败，所以也没有「把 filter 放在应用目录、再告诉 CUPS 去哪找」这条路。
+
+安装链路：
+
+```
+选驱动（厂商驱动 / 内置通用驱动）
+        ↓
+POST /api/drivers/install { id }
+        ↓
+sudo -n /usr/local/lib/fnprint/fnprint-driver-helper apt-install printer-driver-xxx
+        ↓
+apt-get -o DPkg::Lock::Timeout=240 install -y --no-install-recommends
+        ↓
+包内 ppd-updater 触发 CUPS 重新生成 PPD（等 1.2 秒）
+        ↓
+lpinfo -m 里按 drvFiles / driverName / 包名 过滤出新 PPD
+        ↓
+写 data/drivers/installed.json 登记 → 界面可直接选用
+```
+
+### 型号覆盖判定
+
+驱动清单里每个厂商驱动都带 `models` 数组。匹配时厂商命中只算「可能相关」，**型号不在 `models` 里就标注「不覆盖此型号」并排到通用驱动之后**。
+
+实例：`printer-driver-brlaser` 覆盖 HL-2270DW / HL-2220 / HL-2030 / HL-2140，但没有 HL-2250DN。用 brlaser 的 2270DW PPD 驱动 2250DN 会打出乱码或空白，比用通用 PCL 更糟 —— 所以界面显示「未找到覆盖此型号的厂商驱动，建议先用通用驱动」，把 brlaser 折叠到下方并标注原因。
+
+### 驱动清单来源
+
+内置清单覆盖 Brother / HP / Epson / Samsung / Canon 等常见厂商，随包分发，离线可用。设置页可填外部清单 URL，拉取后**按 `id` 与内置清单合并**（外部只写增量即可），失败自动回退内置并提示。
+
+### 权限模型
+
+| 组件 | 运行身份 | 说明 |
+| --- | --- | --- |
+| 生命周期脚本（`cmd/*`） | root | `config/privilege` 的 `run-as: root`；只有 root 才能写 `/usr/local/lib` 与 `/etc/sudoers.d` |
+| 常驻 HTTP 服务 | `fnprint` | `cmd/main` 用 `runuser -u fnprint` 降权启动，不把 HTTP 服务跑在 root 下 |
+| `fnprint-driver-helper` | root（经 sudo 调用） | 唯一特权入口，装到 `/usr/local/lib/fnprint/`，权限 `root:root 0755` |
+
+helper 的安全边界（都是硬校验，不是靠调用方自觉）：
+
+- 只接受 `printer-driver-[a-z0-9-]*` 形式的包名，不是任意 root 执行入口。
+- `install-filter` 的源文件必须 `readlink -f` 后落在 `/vol1/@appdata/fnprint/` 内，且 magic 为 ELF。
+- 目标名强制 `fnp-` 前缀，永不覆盖 CUPS 自带 filter。
+- sudoers 只授权 helper 的绝对路径：`fnprint ALL=(root) NOPASSWD: /usr/local/lib/fnprint/fnprint-driver-helper`。
+
+### 一个时序坑（已修）
+
+`install_init` 在 `app.tgz` **解包之前**执行，那时 `${TRIM_APPDEST}/server/helper/` 还不存在。把 helper 部署写在 `install_init` 里的结果是「未找到驱动助手源文件」，但 sudoers 照样写入成功 —— 留下一条指向不存在文件的授权，联网装驱动静默失效。现在部署与授权都在 `install_callback`，且**只有 helper 真的装成功了才写 sudoers**。
+
+同理，系统重建 `@appdata/fnprint` 时属主是 `root`，常驻服务以 `fnprint` 运行会写不进 `config.json`（`EACCES: ... config.json.XXXXXX.tmp`，表现为应用一直 `starting`）。`install_callback` 里统一 `chown -R fnprint:fnprint` 纠正一次。
+
+
+
+界面选项 → IPP 属性 → CUPS。关键设计：**先读打印机能力集，不支持的项直接丢弃并在作业上标注原因**，而不是静默忽略或报错。
+
+```
+applied: {paper: 'iso_a4_210x297mm', copies: 2, numberUp: 2, ...}
+dropped: ['打印机不支持双面打印', '打印机不支持 彩色 模式']
+```
+
+能力集来自 `Get-Printer-Attributes`，字段包括 `media / mediaSource / mediaType / sides / numberUp / copies / orientation / colorMode / quality / resolution / outputBin / finishings / documentFormats / markerLevels`。
+
+## 从 NAS 打开文件（授权模型）
+
+应用**不会**自己去改文件权限。正确做法写在 `manifest` 里：
+
+```ini
+disable_authorization_path = false
+```
+
+装好之后，用户在「飞牛应用中心 → 打印中心 → 设置 → 授权目录」里把文件夹加进来，系统做两件事：
+
+1. 给应用运行用户授予该目录的 ACL（fnOS 是 `trimacl` 的 Windows ACL 模型，不是 POSIX ACL）；
+2. 把结果写进环境变量 `TRIM_DATA_ACCESSIBLE_PATHS`（冒号分隔）。
+
+应用只读这个变量决定「能看哪里」，越界路径一律拒绝：
+
+```js
+export function inScope(target) {
+  const real = path.resolve(target);
+  for (const root of authorizedPaths()) {
+    if (real === root) return true;
+    if (real.startsWith(`${root}${path.sep}`)) return true;
+  }
+  return false;
+}
+```
+
+`cmd/main` 必须把它透传给降权后的服务进程，否则服务看不到授权结果：
+
+```bash
+TRIM_DATA_ACCESSIBLE_PATHS="${TRIM_DATA_ACCESSIBLE_PATHS:-}" \
+```
+
+### 为什么不用 trimacl 自己授权
+
+我试过，走不通而且方向错：
+
+| 做法 | 结果 |
+| --- | --- |
+| `setfacl -m u:fnprint:rx /vol1/1000/downloads` | 返回 0，`getfacl` 显示有 ACE，`sudo -u fnprint ls` 仍然 Permission denied —— `/vol1` 是挂载了 `trimacl` 选项的 btrfs，POSIX ACL 被静默忽略 |
+| `/usr/trim/bin/trimacl -m "a:u:950:rx:sfd" <path>` | **能用**，但等于应用私自绕过系统授权，用户在界面上看不到、也管不了，卸载后 ACE 还留着 |
+| 让用户把 `/vol1` 整卷授权 | 等于把 NAS 上所有人的文件对打印服务开放，helper 里我加了硬拒绝 |
+
+结论：授权是系统的事，应用只消费 `TRIM_DATA_ACCESSIBLE_PATHS`。
+
+### 只能导入可打印格式
+
+`POST /api/browse/import` 会先过 `kindOf()`，`unknown` 直接跳过。这条是踩坑补的——早期版本把用户选的 3.2 GB `.rar` 复制进了暂存区，纯属浪费磁盘。
+
+## 文件是怎么变成可打印流的
+
+所有输入统一转成 PDF 再提交（`document-format: application/pdf`）：
+
+```
+PDF        → 原样入队
+PostScript → Ghostscript
+图片       → Pillow 按纸型等比缩放居中，一图一页
+纯文本/CSV → HTML(<pre>) → LibreOffice（UTF-8 / GB18030 兜底）
+Office/HTML→ LibreOffice headless
+                ↓
+        按 paper/grayscale/orientation 做 Ghostscript 纸型适配
+                ↓
+        多文件用 gs pdfwrite 合并
+                ↓
+        CUPS Print-Job
+```
+
+两个已在实现里绕开的坑：
+
+1. **HTML/文本经 LibreOffice 会多出一张空白首页** —— 对 `.html/.htm/.xhtml` 显式指定 `--infilter=HTML (StarWriter)`，并额外用 `pdftotext -f 1` + `gs -dFirstPage=2` 兜底裁页。
+2. **`lpadmin -m everywhere` 对老机型会静默失败** —— 命令返回 0，但 PPD 生成失败、队列退化成 `Local Raw Printer`（能力集为空、界面无法选纸型）。因此每次 `lpadmin` 后校验 PPD 文件大小，失败就按候选链降级：`everywhere → generpcl → generic → pwgrast → raw`。
+
+## 打印效果预览是怎么做的
+
+普通缩略图只是把文件渲染出来，看不到实际排布。这里用的是 CUPS 自己的过滤器：
+
+```bash
+PPD=/vol1/@appdata/fnprint/ppd/BRIPP.ppd \
+  /usr/lib/cups/filter/pdftopdf 1 fnprint preview 1 \
+  "media=iso_a4_210x297mm number-up=2 orientation-requested=3" in.pdf > out.pdf
+```
+
+要点（每条都是踩过的坑）：
+
+- **PPD 必须用环境变量传**。当位置参数传会报 `Syntax Error: Document stream is empty`。
+- **必须用打印机的真 PPD**。自制的极简 PPD 能跑，但 media 名不在 `media.defs` 里时会静默退化成 letter。
+- **PPD 从 `/etc/cups/ppd/<name>.ppd` 拿**，那个文件是 `root:lp 0640`，应用读不到。helper 的 `export-ppd <printer>` 把它复制到 `${TRIM_PKGVAR}/ppd/` 并 chown 给应用用户（比 `usermod -aG lp` 可靠——加组要重启进程才生效，而重装/升级会重置进程）。
+- **拼版会改变总页数**：6 页文档 2-up 之后只有 3 张。所以响应头必须回 `X-Fnprint-Pages`，前端翻页器用真实张数；缓存文件名也要带页码，否则第 2 页会命中第 1 页的图。
+
+前端拿到的是「这一张纸长什么样」，与真正送进打印机的那份 PDF 是同一个过滤器算出来的。
+
+### 查看器交互
+
+预览弹窗不是简单的 `<img>`，它是一个小型的图层查看器（`app.js` 里的 `bindViewer` / `zoomAt` / `clampPan`）：
+
+| 操作 | 方式 | 快捷键 |
+| --- | --- | --- |
+| 缩放 | 滚轮（以鼠标位置为锚点）、`+ −` 按钮 | `+` / `-` |
+| 平移 | 按住左键拖动 | — |
+| 还原 100% | 点百分比数字、适应窗口按钮、双击画面 | `0` |
+| 全屏切换 | 工具栏最后一个按钮 | `F` |
+| 翻页 | `‹ ›` 按钮、方向键 | `←` / `→` |
+| 跳页 | 页码输入框回车 | — |
+
+实现上有三个坑：
+
+- **缩放必须围绕鼠标位置**。直接改 `scale()` 会让内容从中心往外跑，放大三次就找不到刚才看的地方。做法是把鼠标相对舞台中心的偏移一起乘进平移量：`x' = cx - (cx - x) * ratio`。
+- **舞台高度会塌陷**。图片是 `position:absolute`，`.body` 里没有流内子元素，`flex:1` 算出来只有 36px 高——于是"图比舞台大"永远不成立，`clampPan()` 把平移量全归零，拖动看起来完全没反应。给 `.body` 补了 `min-height: min(68vh, 720px)` 才正常。
+- **拖动要监听 `window` 而不是容器**。挂在 `.body` 上时 `pointerleave` 会在拖动中途触发，`endDrag` 把状态清掉，实际只能挪几个像素。改成 `window` + 记录 `pointerId`，并用 `e.detail > 1` 让双击的第二下不启动拖动。
+
+## 目录结构
+
+```
+fnprint/
+├── manifest                 # 应用元信息
+├── config/
+│   ├── privilege            # 运行用户 fnprint，加入 lpadmin / www-data
+│   └── resource             # data-share：fnprint/inbox、fnprint/archive
+├── ICON.PNG / ICON_256.PNG
+├── app/
+│   ├── ui/
+│   │   ├── config           # 桌面入口 + 网关路由（gatewayPrefix/gatewaySocket）
+│   │   └── images/          # 64/256 图标
+│   └── server/
+│       ├── server.mjs       # HTTP 服务、路由、鉴权、作业编排
+│       ├── helper/
+│       │   └── fnprint-driver-helper   # 唯一特权入口（root 执行，装到 /usr/local/lib/fnprint/）
+│       ├── data/
+│       │   └── drivers.json            # 内置驱动清单（厂商驱动 + 通用驱动）
+│       ├── lib/
+│       │   ├── ipp.mjs      # 零依赖 IPP 编解码（含 1setOf 多值）
+│       │   ├── cups.mjs     # CUPS 门面：打印机/作业/发现/驱动枚举
+│       │   ├── drivers.mjs  # 驱动清单/推荐/apt 安装/登记
+│       │   ├── convert.mjs  # 任意格式 → PDF
+│       │   ├── multipart.mjs# 流式 multipart 解析
+│       │   └── store.mjs    # 配置/作业/文件持久化
+│       └── public/          # 零依赖前端（原生 JS）
+└── cmd/                     # 生命周期脚本 9 个
+    ├── main                 # start / stop / status / restart
+    ├── install_init / install_callback
+    ├── config_init / config_callback
+    ├── upgrade_init / upgrade_callback
+    └── uninstall_init / uninstall_callback
+```
+
+## 数据与路径
+
+| 用途 | 路径 |
+| --- | --- |
+| 应用代码 | `/vol1/@appcenter/fnprint`（`${TRIM_APPDEST}`） |
+| 配置 / 作业历史 / 上传缓存 | `/vol1/@appdata/fnprint/data`（`${TRIM_PKGVAR}/data`） |
+| 已装驱动登记 | `/vol1/@appdata/fnprint/data/drivers/installed.json` |
+| 服务日志 | `/vol1/@appdata/fnprint/fnprint.log` |
+| Unix Socket | `/vol1/@appcenter/fnprint/app.sock`（`fnprint:www-data`，660） |
+| 投递共享目录 | `/vol1/@appshare/fnprint/inbox` |
+| 归档共享目录 | `/vol1/@appshare/fnprint/archive` |
+| 驱动助手（root） | `/usr/local/lib/fnprint/fnprint-driver-helper` |
+| sudoers 白名单 | `/etc/sudoers.d/fnprint-driver` |
+
+- 上传缓存 7 天自动清理，上限 400 个；作业历史上限 500 条。
+- 卸载不删 `@appdata`（保留配置）；重装后配置延续。
+- 卸载会清掉驱动助手、sudoers 白名单和历史遗留的 `fnp-*` filter，但**不卸载** `printer-driver-*` 包 —— 那些包可能被系统里别的打印机共用，卸载会连带打坏别人的队列。卸载日志里会列出仍留在系统中的包名。
+
+## 共享目录投递
+
+把文件放进 `inbox` 共享目录（Samba / 文件管理器 / 手机 App 均可），应用按轮询间隔自动提交打印，完成后移入 `archive` 并加时间戳前缀。
+
+- `打印后不移动原文件` 勾选则原地保留。
+- 跳过 `.` 开头的隐藏文件和 `.tmp/.part/.crdownload/.download` 临时文件。
+- 打印机暂时不可用时**不登记已处理**，等打印机恢复后会重试（不会永久漏打）。
+- 定时轮询与手动「立即扫描」之间有互斥闩锁，不会重复提交。
+
+## 构建与安装
+
+```bash
+cd /vol1/fnprint-src
+fnpack build -d fnprint --nosign          # 产物 fnprint.fpk
+/usr/trim/bin/appcenter-cli install-fpk /vol1/fnprint-src/fnprint.fpk -v 1
+```
+
+安装后无需手动启动（`install_callback` 会自动 `main start`）。
+
+```bash
+/usr/trim/bin/appcenter-cli start   fnprint
+/usr/trim/bin/appcenter-cli stop    fnprint
+/usr/trim/bin/appcenter-cli uninstall fnprint
+```
+
+> **升级注意**：`appcenter-cli install-fpk` 对已安装的同一版本只回 `Application [fnprint] is installed.`，不会替换代码。升级要 `uninstall` 再 `install-fpk`，或直接把源码 `cp -f` 到 `/vol1/@appcenter/fnprint/` 后 `restart`。
+>
+> **签名注意**：`fnpack build` 必须带 `--nosign`。自建 openssl 证书会报 `Packing failed. Invalid certificate.`，fnpack 只认 `fnpack cert import` 导入的证书。
+
+## 调试
+
+网关会先校验登录态，未登录访问 `/app/fnprint/` 一律返回 `invalid token`（13 字节）——这是预期的门禁行为，不是应用故障。要绕开网关直接验证应用，走 Unix Socket 伪造网关头：
+
+```bash
+curl --unix-socket /vol1/@appcenter/fnprint/app.sock \
+     -H 'x-trim-userid: 1' -H 'x-trim-isadmin: true' \
+     http://localhost/app/fnprint/api/state
+```
+
+直连模式下则用令牌：
+
+```bash
+TOKEN=$(python3 -c "import json;print(json.load(open('/vol1/@appdata/fnprint/data/config.json'))['direct']['token'])")
+curl "http://127.0.0.1:8099/api/state?token=$TOKEN"
+```
+
+健康检查：`GET /healthz` → `{"ok":true,"version":"0.1.0"}`
+
+## API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/state` | 汇总状态（打印机、配置、计数、CUPS 健康） |
+| GET | `/api/printers` | 打印机列表（含能力集） |
+| POST | `/api/printers` | 接入打印机 `{name, deviceUri, model, info, location, setDefault, shared}`；`model` 可为 `auto` / `everywhere` / `drv:///xxx.drv/yyy.ppd` |
+| GET | `/api/printers/:name` | 单机详情 + PPD 选项 |
+| DELETE | `/api/printers/:name` | 移除 |
+| POST | `/api/printers/:name/default` | 设为默认 |
+| POST | `/api/printers/:name/control` | `{action: pause\|resume\|accept\|reject}` |
+| GET | `/api/discover?force=1` | 局域网扫描（15 秒缓存） |
+| GET | `/api/drivers` | 驱动总览：lpinfo 可用驱动 + 清单 + 已装 + 健康 |
+| GET | `/api/drivers/health` | 驱动安装环境自检 |
+| GET | `/api/drivers/manifest` | 当前生效的驱动清单 |
+| POST | `/api/drivers/suggest` | `{makeModel, pdl, formats}` 推荐驱动（含型号覆盖判定） |
+| POST | `/api/drivers/install` | `{id}` 联网安装驱动包（管理员） |
+| DELETE | `/api/drivers/:id` | 卸载驱动包（管理员） |
+| POST | `/api/upload` | multipart 上传，字段名 `files` |
+| POST | `/api/fetch` | `{url}` 拉取远端文件（仅 http/https，60 秒超时） |
+| DELETE | `/api/files/:id` | 删除待打印文件 |
+| GET | `/api/files/:id/preview` | 首页预览 PNG（`?full=1` 为高清版） |
+| POST | `/api/print` | `{printer, fileIds, options}` 提交打印 |
+| GET | `/api/jobs` | 队列 + 历史（含外部来源作业） |
+| DELETE | `/api/jobs/:id` | 取消 |
+| POST | `/api/jobs/:id/cancel` | 取消（显式路径） |
+| POST | `/api/jobs/:id/action` | `{action: reprint\|hold\|release\|retry}` |
+| GET | `/api/config` | 配置（`?reveal=1` 管理员可读完整令牌） |
+| PUT | `/api/config` | 修改配置（管理员） |
+| POST | `/api/token/reset` | 重置直连令牌（管理员） |
+| POST | `/api/direct` | `{enabled, port, allowLan}` 启停直连端口 |
+| POST | `/api/inbox` | `{enabled, dir, printer, pollSeconds, keepOriginal}` |
+| POST | `/api/inbox/scan` | 立即扫描共享目录 |
+| GET | `/api/logs?lines=150` | 服务日志 |
+| POST | `/api/login` | 直连模式令牌登录（写 Cookie） |
+| GET | `/healthz` | 健康检查 |
+
+## 已知限制
+
+- **不自己改文件权限**。想打印 NAS 上的文件，必须先在应用设置里授权目录；应用不会也不能绕过这一步。
+- **同一台机器上的设备队列共用**。删掉队列会连系统其它打印需求一起消失，所以只删自己建的那几台。
+
+- 只处理 PDF 渲染链路，不支持打印机专有的 PCL/PS 直通（`document-format` 固定为 `application/pdf`）。
+- 不支持的输入格式会在提交时报 `不支持的文件类型：xxx`，不会静默丢弃。
+- 作业状态依赖轮询（首轮 1.5 秒，之后 3 秒），不是推送。
+- 服务重启会丢失内存中的跟踪器，启动时用 `reconcileJobs()` 向 CUPS 重新对齐状态。
+- 打印机离线时 CUPS 会把作业停在 `processing`，界面显示「打印中」并在黄色行给出 CUPS 的原始原因（如 `打印机暂时不存在或不可用。`）。这是 CUPS 的真实状态，打印机恢复后会自行继续。

@@ -1,0 +1,21 @@
+# 构建产物
+*.fpk
+app.tgz
+fnprint.fpk
+
+# 开发者私钥与证书：绝不入库
+certs/
+*.key
+*.crt
+*.pem
+
+# 运行时产物（这些目录只在 ${TRIM_PKGVAR} 里出现，不是包内的 app/server/data）
+node_modules/
+*.log
+.DS_Store
+
+# 注意：不要写裸 `data/`——它会连带忽略 app/server/data/drivers.json
+# （内置驱动清单，必须入库）。这里的路径都是相对包根的运行时目录。
+/ppd/
+/inbox/
+/archive/

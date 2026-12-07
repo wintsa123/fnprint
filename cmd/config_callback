@@ -1,0 +1,12 @@
+#!/bin/bash
+# 配置变更后：重启服务使新配置生效。
+set -u
+
+CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_FILE="${TRIM_PKGVAR}/fnprint.log"
+
+echo "$(date '+%F %T') [config] 配置已变更，重启服务" >> "$LOG_FILE" 2>/dev/null
+
+"${CMD_DIR}/main" stop >/dev/null 2>&1 || true
+"${CMD_DIR}/main" start >> "$LOG_FILE" 2>&1 || true
+exit 0

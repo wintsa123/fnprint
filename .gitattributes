@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.PNG binary
+*.png binary
+cmd/* text eol=lf
+app/server/helper/* text eol=lf

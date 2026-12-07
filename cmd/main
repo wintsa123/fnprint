@@ -1,0 +1,145 @@
+#!/bin/bash
+# 打印中心 · 生命周期脚本
+# start | stop | status
+set -u
+
+export PATH="/var/apps/nodejs_v22/target/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+APP_DIR="${TRIM_APPDEST:?TRIM_APPDEST 未设置}"
+VAR_DIR="${TRIM_PKGVAR:?TRIM_PKGVAR 未设置}"
+SOCKET_PATH="${APP_DIR}/app.sock"
+PID_FILE="${VAR_DIR}/service.pid"
+LOG_FILE="${VAR_DIR}/fnprint.log"
+
+fail() {
+    printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+    echo "$(date '+%F %T') [main] $1" >> "$LOG_FILE" 2>/dev/null
+    exit 1
+}
+
+service_pid() {
+    # 生命周期脚本可能经 runuser 启动服务，此时 PID_FILE 里是 runuser 的 pid，
+    # 真正的 node 进程是它的子进程。优先按 cmdline 精确匹配，避免把同名的
+    # 其他实例（例如上个版本残留）误判为当前服务。
+    local pid
+    [ -f "$PID_FILE" ] && read -r pid < "$PID_FILE"
+    if [[ "${pid:-}" =~ ^[1-9][0-9]*$ ]] && [ -r "/proc/$pid/cmdline" ] \
+       && tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fxq "${APP_DIR}/server/server.mjs"; then
+        printf '%s' "$pid"
+        return 0
+    fi
+    # 回退：扫 /proc 找本项目 server.mjs 的 node 进程。
+    # runuser 的 cmdline 里也含这个路径，必须排除，否则 stop 只杀掉包装进程、
+    # 真正的 node 会变成孤儿继续占着 socket。
+    for d in /proc/[0-9]*; do
+        [ -r "$d/cmdline" ] || continue
+        first="$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | head -n1)"
+        case "$(basename "${first:-}")" in
+            runuser|sudo|setsid|env|sh|bash) continue ;;
+        esac
+        if tr '\0' '\n' < "$d/cmdline" 2>/dev/null | grep -Fxq "${APP_DIR}/server/server.mjs"; then
+            printf '%s' "${d#/proc/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+is_running() {
+    service_pid >/dev/null 2>&1
+}
+
+case "${1:-}" in
+start)
+    mkdir -p "$VAR_DIR" || fail '无法创建运行目录。'
+    is_running && exit 0
+
+    command -v node >/dev/null 2>&1 || fail '请先安装并启动 Node.js v22 运行环境（nodejs_v22）。'
+
+    # 网关 socket 必须对 www-data 可写，否则统一网关无法转发请求。
+    SOCKET_GID="$(getent group www-data | cut -d: -f3)"
+    [[ "$SOCKET_GID" =~ ^[0-9]+$ ]] || fail '未找到飞牛网页网关 www-data 用户组。'
+    export SOCKET_GID
+
+    export SOCKET_PATH
+    export GATEWAY_PREFIX="/app/fnprint"
+    export FNPRINT_DATA="${VAR_DIR}/data"
+    export TRIM_APPDEST TRIM_PKGVAR TRIM_PKGETC TRIM_PKGTMP TRIM_PKGHOME TRIM_APPNAME
+    # config/resource 声明的共享目录（冒号分隔），用于「共享目录投递」默认路径。
+    export TRIM_DATA_SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}"
+    export TRIM_DATA_ACCESSIBLE_PATHS="${TRIM_DATA_ACCESSIBLE_PATHS:-}"
+
+    mkdir -p "$FNPRINT_DATA" || fail '无法创建数据目录。'
+
+    # CUPS 不可用时也允许启动：界面会显示 CUPS 状态并提供排查信息。
+    rm -f "$SOCKET_PATH" "$PID_FILE"
+
+    # 生命周期脚本在 root 模式下运行（install_init 需要部署 filter helper 与
+    # sudoers），但常驻服务必须以包用户运行，避免把整个 HTTP 服务跑在 root 下。
+    RUN_USER="${TRIM_USERNAME:-fnprint}"
+    NODE_BIN="$(command -v node)"
+    if [ "$(id -u)" = "0" ] && id "$RUN_USER" >/dev/null 2>&1; then
+        setsid runuser -u "$RUN_USER" -- env \
+            PATH="$PATH" \
+            SOCKET_PATH="$SOCKET_PATH" \
+            SOCKET_GID="$SOCKET_GID" \
+            GATEWAY_PREFIX="$GATEWAY_PREFIX" \
+            FNPRINT_DATA="$FNPRINT_DATA" \
+            TRIM_APPDEST="$TRIM_APPDEST" \
+            TRIM_PKGVAR="${TRIM_PKGVAR:-}" \
+            TRIM_PKGETC="${TRIM_PKGETC:-}" \
+            TRIM_PKGTMP="${TRIM_PKGTMP:-}" \
+            TRIM_PKGHOME="${TRIM_PKGHOME:-}" \
+            TRIM_APPNAME="${TRIM_APPNAME:-}" \
+            TRIM_DATA_SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}" \
+            TRIM_DATA_ACCESSIBLE_PATHS="${TRIM_DATA_ACCESSIBLE_PATHS:-}" \
+            HOME="$VAR_DIR" \
+            "$NODE_BIN" "${APP_DIR}/server/server.mjs" >> "$LOG_FILE" 2>&1 &
+    else
+        setsid nohup "$NODE_BIN" "${APP_DIR}/server/server.mjs" >> "$LOG_FILE" 2>&1 &
+    fi
+    echo $! > "$PID_FILE"
+
+    for _ in $(seq 1 80); do
+        if is_running && [ -S "$SOCKET_PATH" ]; then
+            echo "$(date '+%F %T') [main] started pid=$(service_pid)" >> "$LOG_FILE"
+            exit 0
+        fi
+        sleep 0.1
+    done
+
+    if is_running; then
+        kill -TERM "$(cat "$PID_FILE")" 2>/dev/null
+    fi
+    rm -f "$PID_FILE" "$SOCKET_PATH"
+    fail "服务启动失败，请查看 $LOG_FILE"
+    ;;
+stop)
+    svc_pid="$(service_pid 2>/dev/null || true)"
+    if [ -n "$svc_pid" ]; then
+        kill -TERM "$svc_pid" 2>/dev/null || true
+        for _ in $(seq 1 80); do
+            is_running || break
+            sleep 0.1
+        done
+        if is_running; then
+            kill -KILL "$svc_pid" 2>/dev/null || true
+            sleep 0.3
+        fi
+    fi
+    # runuser 父进程可能仍在，连同进程组一起收尾
+    if [ -f "$PID_FILE" ]; then
+        wrap_pid="$(cat "$PID_FILE")"
+        [[ "$wrap_pid" =~ ^[1-9][0-9]*$ ]] && kill -TERM "$wrap_pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE" "$SOCKET_PATH"
+    echo "$(date '+%F %T') [main] stopped" >> "$LOG_FILE"
+    ;;
+status)
+    is_running && [ -S "$SOCKET_PATH" ] && exit 0
+    exit 3
+    ;;
+*)
+    fail '支持的命令：start、stop、status。'
+    ;;
+esac

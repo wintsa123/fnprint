@@ -1,0 +1,46 @@
+#!/bin/bash
+# 卸载后：清理本应用在系统里留下的特权痕迹。
+#
+# 只清理本应用自己创建的、有明确前缀的东西：
+#   - /usr/local/lib/fnprint/fnprint-driver-helper（驱动助手）
+#   - /etc/sudoers.d/fnprint-driver（对应的 sudoers 白名单）
+#   - /usr/lib/cups/filter/fnp-*（早期版本手工装的 filter）
+# 绝不碰 CUPS 自带 filter、也不卸载用户通过 apt 装上的 printer-driver-* 包：
+# 那些包可能被系统里别的打印机共用，卸载会连带打坏别人的队列。
+set -u
+
+LOG_FILE="${TRIM_PKGVAR:-/tmp}/fnprint.log"
+note() {
+    echo "$(date '+%F %T') [uninstall] $1" >> "$LOG_FILE" 2>/dev/null
+}
+
+note "应用已卸载"
+
+# ---- sudoers 白名单 ----
+if [ -f /etc/sudoers.d/fnprint-driver ]; then
+    rm -f /etc/sudoers.d/fnprint-driver && note "已移除 sudoers 白名单"
+fi
+
+# ---- 驱动助手 ----
+if [ -d /usr/local/lib/fnprint ]; then
+    rm -rf /usr/local/lib/fnprint && note "已移除驱动助手目录"
+fi
+
+# ---- 历史遗留的 fnp- filter（现在驱动走 apt，不再需要）----
+for f in /usr/lib/cups/filter/fnp-*; do
+    [ -e "$f" ] || continue
+    rm -f "$f" && note "已移除 filter $(basename "$f")"
+done
+
+# ---- 提示用户自行清理不再需要的驱动包 ----
+installed_pkgs=""
+if [ -f "${TRIM_PKGVAR:-/nonexistent}/data/drivers/installed.json" ]; then
+    installed_pkgs="$(grep -o '"pkg"[[:space:]]*:[[:space:]]*"[^"]*"' \
+        "${TRIM_PKGVAR}/data/drivers/installed.json" 2>/dev/null \
+        | sed 's/.*"\(printer-driver-[^"]*\)"/\1/' | sort -u | tr '\n' ' ')"
+fi
+if [ -n "$installed_pkgs" ]; then
+    note "以下驱动包仍留在系统中，如不再需要可手动卸载：${installed_pkgs}"
+fi
+
+exit 0

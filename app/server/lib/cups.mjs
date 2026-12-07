@@ -1,0 +1,808 @@
+// CUPS 门面：把 IPP 细节收敛成应用可用的打印机/作业操作。
+// 查询与打印走 IPP（精确控制属性），打印机增删改走 lpadmin（复用 CUPS 的
+// 驱动解析与错误信息，必要时回退到 CUPS-Add-Modify-Printer）。
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { ippRequest, first, all, OPERATION, PRINTER_STATE, JOB_STATE } from './ipp.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const CUPS_SOCKET = '/run/cups/cups.sock';
+const LPADMIN = '/usr/sbin/lpadmin';
+const LPINFO = '/usr/sbin/lpinfo';
+const LPOPTIONS = '/usr/bin/lpoptions';
+const LPSTAT = '/usr/bin/lpstat';
+
+export class CupsError extends Error {
+  constructor(message, detail) {
+    super(message);
+    this.name = 'CupsError';
+    this.detail = detail;
+  }
+}
+
+/** 选择与 cupsd 通信的方式：优先本机 Unix Socket。 */
+export function connection() {
+  try {
+    const st = fs.statSync(CUPS_SOCKET);
+    if (st.isSocket()) return { socketPath: CUPS_SOCKET };
+  } catch { /* 继续回退 */ }
+  return { host: '127.0.0.1', port: 631 };
+}
+
+function ipp(opts) {
+  return ippRequest({ ...connection(), ...opts });
+}
+
+async function run(cmd, args, { timeout = 30000 } = {}) {
+  try {
+    const { stdout, stderr } = await execFileAsync(cmd, args, {
+      timeout,
+      maxBuffer: 8 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+    });
+    return { ok: true, stdout, stderr };
+  } catch (err) {
+    return { ok: false, stdout: err.stdout || '', stderr: err.stderr || err.message, code: err.code };
+  }
+}
+
+const OPERATION_ATTRS = (extra = []) => [
+  ['attributes-charset', 'charset', 'utf-8'],
+  ['attributes-natural-language', 'naturalLanguage', 'zh-cn'],
+  ...extra,
+];
+
+/* ------------------------------------------------------------------ */
+/* 打印机                                                              */
+/* ------------------------------------------------------------------ */
+
+const PRINTER_ATTRS = [
+  'printer-name', 'printer-uri-supported', 'printer-state', 'printer-state-message',
+  'printer-state-reasons', 'printer-is-accepting-jobs', 'printer-is-shared', 'printer-info',
+  'printer-location', 'printer-make-and-model', 'device-uri', 'printer-type',
+  'media-supported', 'media-default', 'media-ready', 'media-source-supported',
+  'sides-supported', 'sides-default', 'number-up-supported', 'copies-supported',
+  'orientation-requested-supported', 'print-color-mode-supported', 'print-color-mode-default',
+  'print-quality-supported', 'printer-resolution-supported', 'printer-resolution-default',
+  'output-bin-supported', 'finishings-supported', 'media-type-supported', 'marker-levels',
+  'document-format-supported', 'printer-commands', 'printer-more-info',
+  'job-creation-attributes-supported', 'printer-uuid',
+];
+
+/** 列出所有打印机（含能力）。 */
+export async function listPrinters() {
+  const res = await ipp({
+    operationId: OPERATION['CUPS-Get-Printers'],
+    path: '/',
+    groups: [
+      { tag: 0x01, attrs: OPERATION_ATTRS([['requested-attributes', 'keyword', PRINTER_ATTRS, true]]) },
+    ],
+  });
+  if (res.statusCode >= 0x0400) throw new CupsError(`读取打印机列表失败：${res.status}`, res.status);
+  const printers = [];
+  for (const g of res.groups) {
+    if (g.tag !== 0x04) continue;
+    const get = (n) => {
+      const e = g.attrs.get(n);
+      return e && e.values.length ? e.values[0] : undefined;
+    };
+    const getName = get('printer-name');
+    if (!getName) continue;
+    printers.push(normalizePrinter(g));
+  }
+  return printers;
+}
+
+function normalizePrinter(group) {
+  const get = (n) => {
+    const e = group.attrs.get(n);
+    return e && e.values.length ? e.values[0] : undefined;
+  };
+  const getAll = (n) => {
+    const e = group.attrs.get(n);
+    return e ? e.values : [];
+  };
+  const name = get('printer-name');
+  const stateCode = get('printer-state');
+  return {
+    name,
+    uri: get('printer-uri-supported') || `ipp://localhost:631/printers/${encodeURIComponent(name)}`,
+    state: PRINTER_STATE[stateCode] || 'unknown',
+    stateMessage: get('printer-state-message') || '',
+    stateReasons: getAll('printer-state-reasons'),
+    accepting: get('printer-is-accepting-jobs') === true,
+    shared: get('printer-is-shared') === true,
+    info: get('printer-info') || '',
+    location: get('printer-location') || '',
+    model: get('printer-make-and-model') || '',
+    deviceUri: get('device-uri') || '',
+    uuid: get('printer-uuid') || '',
+    capabilities: {
+      media: getAll('media-supported'),
+      mediaDefault: get('media-default'),
+      mediaReady: getAll('media-ready'),
+      mediaSource: getAll('media-source-supported'),
+      mediaType: getAll('media-type-supported'),
+      sides: getAll('sides-supported'),
+      sidesDefault: get('sides-default'),
+      numberUp: getAll('number-up-supported'),
+      copies: get('copies-supported'),
+      orientation: getAll('orientation-requested-supported'),
+      colorMode: getAll('print-color-mode-supported'),
+      quality: getAll('print-quality-supported'),
+      resolution: getAll('printer-resolution-supported'),
+      outputBin: getAll('output-bin-supported'),
+      finishings: getAll('finishings-supported'),
+      documentFormats: getAll('document-format-supported'),
+      markerLevels: getAll('marker-levels'),
+    },
+  };
+}
+
+/** 读取单台打印机属性，不存在时返回 null。 */
+export async function getPrinter(name) {
+  const res = await ipp({
+    operationId: OPERATION['Get-Printer-Attributes'],
+    path: `/printers/${encodeURIComponent(name)}`,
+    groups: [
+      {
+        tag: 0x01,
+        attrs: OPERATION_ATTRS([
+          ['printer-uri', 'uri', `ipp://localhost:631/printers/${encodeURIComponent(name)}`],
+          ['requested-attributes', 'keyword', PRINTER_ATTRS, true],
+        ]),
+      },
+    ],
+  });
+  if (res.statusCode === 0x0406) return null;
+  if (res.statusCode >= 0x0400) throw new CupsError(`读取打印机 ${name} 失败：${res.status}`, res.status);
+  const g = res.groups.find((x) => x.tag === 0x04);
+  return g ? normalizePrinter(g) : null;
+}
+
+/** 通过 lpoptions 读取 PPD 层面可选项（本地驱动），失败则返回空。 */
+export async function ppdOptions(name) {
+  const r = await run(LPOPTIONS, ['-p', name, '-l']);
+  if (!r.ok) return [];
+  const out = [];
+  for (const line of r.stdout.split('\n')) {
+    const m = line.match(/^([^:]+):\s*(.*)$/);
+    if (!m) continue;
+    const [keyPart, valuePart] = [m[1].trim(), m[2].trim()];
+    if (!keyPart) continue;
+    let key = keyPart;
+    let label = keyPart;
+    const slash = keyPart.indexOf('/');
+    if (slash > 0) {
+      key = keyPart.slice(0, slash);
+      label = keyPart.slice(slash + 1);
+    }
+    const values = valuePart.split(/\s+/).filter(Boolean).map((v) => {
+      const def = v.startsWith('*');
+      return { value: def ? v.slice(1) : v, label: def ? v.slice(1) : v, default: def };
+    });
+    if (!values.length) continue;
+    out.push({ key, label, values, multiple: false });
+  }
+  return out;
+}
+
+/** 新增或修改打印机：按候选驱动依次尝试，失败自动降级。 */
+export async function upsertPrinter({ name, deviceUri, model, localPpd, info, location, shared = true, options = {} }) {
+  // localPpd：驱动库编译出的 PPD 绝对路径（由 drivers.mjs 解析）。
+  // 走 `lpadmin -P` 直接用，不需要把 PPD 复制进 /usr/share/cups/model（那要 root）。
+  if (localPpd) {
+    if (!fs.existsSync(localPpd)) {
+      throw new CupsError(`驱动 PPD 不存在：${localPpd}`, []);
+    }
+    const r = await addPrinter({ name, deviceUri, ppdPath: localPpd, info, location, shared, options });
+    if (r.ok) return { name, model: path.basename(localPpd), note: '驱动库 PPD' };
+    throw new CupsError(`添加打印机失败：${r.stderr}`, [r.stderr]);
+  }
+
+  // 队列已存在且没有给新驱动时，保留原样，避免「重新添加」把可用队列打坏。
+  if (localPpd === undefined && (model === undefined || model === null || model === '')) {
+    const existing = await getPrinter(name);
+    if (existing) return { name, model: existing.model || '', note: '已存在，未改动' };
+  }
+
+  const wanted = (model || 'auto').trim();
+  const candidates = wanted === 'auto'
+    ? await autoModelCandidates(deviceUri)
+    : [{ model: wanted, note: '' }, ...fallbackModels().filter((x) => x.model !== wanted)];
+
+  const errors = [];
+  for (const cand of candidates) {
+    const r = await addPrinter({ name, deviceUri, model: cand.model, info, location, shared, options });
+    if (r.ok) {
+      const label = cand.model || 'raw';
+      return { name, model: label, note: cand.note || '' };
+    }
+    errors.push(`${cand.model || 'raw'}: ${r.stderr}`);
+  }
+  throw new CupsError(`添加打印机失败：${errors.join(' / ')}`, errors);
+}
+
+/** 执行一次 lpadmin 添加/修改。 */
+async function addPrinter({ name, deviceUri, model, ppdPath, info, location, shared, options }) {
+  const args = ['-p', name, '-v', deviceUri];
+  // ppdPath 优先：驱动库里编译好的 PPD 用绝对路径交给 lpadmin，
+  // 免去把 PPD 复制进 /usr/share/cups/model（那需要 root）。
+  if (ppdPath) args.push('-P', ppdPath);
+  else if (model) args.push('-m', model);
+  if (info) args.push('-D', info);
+  if (location) args.push('-L', location);
+  args.push('-o', `printer-is-shared=${shared ? 'true' : 'false'}`);
+  for (const [k, v] of Object.entries(options || {})) {
+    if (k.startsWith('__') || v === undefined || v === null || v === '') continue;
+    args.push('-o', `${k}=${v}`);
+  }
+  args.push('-E');
+  const r = await run(LPADMIN, args);
+  const stderr = (r.stderr || '').split('\n').filter((l) => l && !/deprecated/i.test(l)).join(' ').trim();
+  if (!r.ok) return { ok: false, stderr };
+
+  // lpadmin 对 PPD 生成失败仍返回 0（CUPS 只把错误写进 error_log），
+  // 因此必须确认 PPD 真的落地，否则队列会变成没有纸型能力的 Local Raw Printer。
+  if (model || ppdPath) {
+    const ppd = `/etc/cups/ppd/${name}.ppd`;
+    let size = 0;
+    try { size = fs.statSync(ppd).size; } catch { size = 0; }
+    if (size < 200) {
+      return { ok: false, stderr: stderr || `驱动 ${model || ppdPath} 未能生成 PPD（设备可能不提供 IPP 属性）` };
+    }
+  }
+  return { ok: true, stderr };
+}
+
+/** 通用降级链。 */
+function fallbackModels() {
+  return [
+    { model: 'drv:///sample.drv/generpcl.ppd', note: 'PCL 兼容驱动（回退）' },
+    { model: 'drv:///sample.drv/generic.ppd', note: 'PostScript 兼容驱动（回退）' },
+    { model: 'drv:///cupsfilters.drv/pwgrast.ppd', note: 'PWG Raster 驱动（回退）' },
+    { model: '', note: 'raw 队列（回退）' },
+  ];
+}
+
+/** 依据设备探测结果排列候选驱动。 */
+async function autoModelCandidates(deviceUri) {
+  const probe = await probeDevice(deviceUri);
+  const pdl = (probe.pdl || '').toLowerCase();
+  const formats = (probe.formats || []).join(' ').toLowerCase();
+  const model = (probe.makeModel || '').toLowerCase();
+  const isIpp = /^(ipp|ipps):/i.test(deviceUri);
+  const out = [];
+
+  // IPP 设备先试 IPP Everywhere：能拿到属性时纸型/双面选项最完整。
+  if (isIpp) out.push({ model: 'everywhere', note: 'IPP Everywhere 自动驱动' });
+
+  if (pdl.includes('pcl') || /image\/pcl|pcl/.test(formats) || /pcl|laserjet|hl-|brother/.test(model)) {
+    out.push({ model: 'drv:///sample.drv/generpcl.ppd', note: 'PCL 兼容驱动' });
+  }
+  if (pdl.includes('postscript') || /postscript/.test(formats) || /postscript/.test(model)) {
+    out.push({ model: 'drv:///sample.drv/generic.ppd', note: 'PostScript 兼容驱动' });
+  }
+  if (/image\/pwg-raster|image\/urf/.test(formats)) {
+    out.push({ model: 'drv:///cupsfilters.drv/pwgrast.ppd', note: 'PWG Raster 驱动' });
+  }
+
+  for (const f of fallbackModels()) {
+    if (!out.some((x) => x.model === f.model)) out.push(f);
+  }
+  return out;
+}
+
+/** 探测设备：IPP 走 IPP 属性查询，socket/lpd 走 DNS-SD 记录匹配。 */
+async function probeDevice(deviceUri) {
+  const info = { pdl: '', makeModel: '', rp: '', host: '', formats: [], media: [], reachable: false };
+  if (!deviceUri) return info;
+
+  if (/^(ipp|ipps|http|https):/i.test(deviceUri)) {
+    try {
+      const u = new URL(deviceUri);
+      const port = Number(u.port) || (u.protocol === 'ipps:' ? 443 : 631);
+      const res = await ippRequest({
+        host: u.hostname,
+        port,
+        path: u.pathname || '/',
+        operationId: OPERATION['Get-Printer-Attributes'],
+        groups: [{
+          tag: 0x01,
+          attrs: [
+            ['attributes-charset', 'charset', 'utf-8'],
+            ['attributes-natural-language', 'naturalLanguage', 'en'],
+            ['printer-uri', 'uri', deviceUri],
+            ['requested-attributes', 'keyword', [
+              'printer-make-and-model', 'document-format-supported',
+              'media-supported', 'printer-resolution-supported',
+            ], true],
+          ],
+        }],
+        timeout: 8000,
+      });
+      info.reachable = true;
+      info.makeModel = (first(res, 'printer-make-and-model') || '').toString();
+      info.formats = all(res, 'document-format-supported').map(String);
+      info.media = all(res, 'media-supported').map(String);
+      return info;
+    } catch {
+      return info;
+    }
+  }
+
+  // socket / lpd：用 DNS-SD 记录匹配地址，拿到 PDL 与型号。
+  const m = deviceUri.match(/^(socket|lpd):\/\/([^/:]+)(?::(\d+))?/i);
+  if (m) {
+    const host = m[2];
+    const found = (await avahiPrinters().catch(() => []))
+      .find((p) => p.address === host || p.host === host || (p.host || '').startsWith(host));
+    if (found) {
+      info.pdl = found.pdl || '';
+      info.makeModel = found.makeModel || '';
+      info.reachable = true;
+    }
+    return info;
+  }
+  return info;
+}
+
+/** 删除打印机。 */
+export async function deletePrinter(name) {
+  const r = await run(LPADMIN, ['-x', name]);
+  if (!r.ok) throw new CupsError(`删除打印机失败：${(r.stderr || '').trim()}`, r.stderr);
+  return true;
+}
+
+/** 设置默认打印机。 */
+export async function setDefaultPrinter(name) {
+  const r = await run(LPADMIN, ['-d', name]);
+  if (!r.ok) throw new CupsError(`设置默认打印机失败：${(r.stderr || '').trim()}`, r.stderr);
+  return true;
+}
+
+/** 暂停/恢复/接受/拒绝作业。 */
+export async function controlPrinter(name, action) {
+  // lpadmin 的 -o printer-state=... 并不会改状态：CUPS 的状态由 cupsenable /
+  // cupsdisable / cupsaccept / cupsreject 这四个命令控制。
+  const CUPSENABLE = '/usr/sbin/cupsenable';
+  const CUPSDISABLE = '/usr/sbin/cupsdisable';
+  const CUPSACCEPT = '/usr/sbin/cupsaccept';
+  const CUPSREJECT = '/usr/sbin/cupsreject';
+
+  let cmd;
+  let args;
+  switch (action) {
+    case 'pause':
+    case 'stop':
+    case 'disable':
+      cmd = CUPSDISABLE;
+      args = ['-r', 'Paused by fnPrint', name];
+      break;
+    case 'resume':
+    case 'start':
+    case 'enable':
+      cmd = CUPSENABLE;
+      args = [name];
+      break;
+    case 'accept':
+      cmd = CUPSACCEPT;
+      args = [name];
+      break;
+    case 'reject':
+      cmd = CUPSREJECT;
+      args = [name];
+      break;
+    default:
+      throw new CupsError(`未知的打印机操作：${action}`);
+  }
+  const r = await run(cmd, args, { timeout: 20000 });
+  if (!r.ok) throw new CupsError(`打印机操作失败：${(r.stderr || '').trim()}`, r.stderr);
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* 设备发现                                                            */
+/* ------------------------------------------------------------------ */
+
+/** 解析 avahi-browse 的 -rtp 输出，得到局域网打印机列表。 */
+export async function avahiPrinters() {
+  // avahi-browse 一次只接受一个服务类型（多参数会报 Too many arguments），逐个查询后合并。
+  // 注意：-t 输出里的 service 字段是本地化的服务描述（如 Internet Printer），并非 _ipp._tcp，
+  // 因此这里按查询的类型回填真实 service 名。
+  const TYPES = ['_ipp._tcp', '_ipps._tcp', '_pdl-datastream._tcp', '_printer._tcp'];
+  const results = await Promise.all(TYPES.map((t) => run('/usr/bin/avahi-browse', ['-rtp', t], { timeout: 3500 })
+    .catch(() => ({ stdout: '' }))
+    .then((r) => ({ type: t, stdout: r.stdout || '' }))));
+  const seen = new Map();
+  for (const { type, stdout } of results) {
+    for (const line of stdout.split('\n')) {
+      if (!line.startsWith('=')) continue;
+      const parts = parseAvahiLine(line);
+      if (!parts) continue;
+      const key = `${parts.host}:${parts.port}:${parts.rp}`;
+      const prev = seen.get(key);
+      const entry = {
+        source: 'dnssd',
+        service: type,
+        title: unescapeDnssd(parts.name),
+        host: parts.host,
+        address: parts.address,
+        port: parts.port,
+        rp: parts.rp,
+        pdl: parts.txt.pdl || '',
+        makeModel: parts.txt.ty || parts.txt.product || '',
+        uuid: parts.txt.uuid || '',
+        color: parts.txt.Color === 'T',
+        duplex: parts.txt.Duplex === 'T',
+        note: parts.txt.note || '',
+      };
+      // 同一设备会以多种服务类型出现：优先保留 IPP，其次 IPPS，再次 PDL，最后 LPD。
+      const rank = (s) => ({ '_ipp._tcp': 0, '_ipps._tcp': 1, '_pdl-datastream._tcp': 2 }[s] ?? 3);
+      if (!prev || rank(entry.service) < rank(prev.service)) seen.set(key, entry);
+    }
+  }
+  return [...seen.values()];
+}
+
+function parseAvahiLine(line) {
+  // 去掉前导 "=;" 后字段为：iface;proto;name;service;domain;host;address;port;"txt"
+  const fields = splitSemicolon(line.slice(2));
+  if (fields.length < 9) return null;
+  const [iface, proto, name, service, domain, host, address, port, txt] = fields;
+  const txtMap = {};
+  const txtRaw = txt || '';
+  for (const m of txtRaw.matchAll(/"([^"]+)"/g)) {
+    const kv = m[1];
+    const eq = kv.indexOf('=');
+    if (eq > 0) txtMap[kv.slice(0, eq)] = kv.slice(eq + 1);
+    else txtMap[kv] = '';
+  }
+  return { iface, proto, name, service, domain, host, address, port: Number(port), rp: txtMap.rp || '', txt: txtMap };
+}
+
+function splitSemicolon(s) {
+  const out = [];
+  let cur = '';
+  let inQuote = false;
+  for (const ch of s) {
+    if (ch === '"') inQuote = !inQuote;
+    if (ch === ';' && !inQuote) { out.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+function unescapeDnssd(s) {
+  return String(s || '').replace(/\\(\d{3})/g, (_, d) => String.fromCharCode(parseInt(d, 10)));
+}
+
+/** lpinfo -v 的设备 URI 列表。 */
+export async function lpinfoDevices() {
+  const r = await run(LPINFO, ['-v']);
+  const out = [];
+  for (const line of (r.stdout || '').split('\n')) {
+    const m = line.match(/^network\s+(\S+)$/);
+    if (!m) continue;
+    const uri = m[1];
+    if (/^(dnssd|ipp|ipps|socket|lpd|http|https|smb):/.test(uri)) out.push({ source: 'lpinfo', uri });
+  }
+  return out;
+}
+
+/** 驱动（PPD）列表，供手工选择。 */
+export async function driverList() {
+  const r = await run(LPINFO, ['-m']);
+  const out = [];
+  for (const line of (r.stdout || '').split('\n')) {
+    const m = line.match(/^(\S+)\s+(.+)$/);
+    if (!m) continue;
+    out.push({ model: m[1], label: m[2] });
+  }
+  return out;
+}
+
+/** 合并发现结果，生成可供 UI 选择的候选设备。 */
+// 设备发现要跑 avahi-browse（4 个类型）和 lpinfo -v（DNS-SD 扫描约 4 秒），
+// 界面反复刷新时缓存 15 秒，避免每次点“扫描局域网”都等 4 秒。
+let discoverCache = { at: 0, data: null };
+const DISCOVER_TTL = 15000;
+
+export async function discover({ force = false } = {}) {
+  if (!force && discoverCache.data && Date.now() - discoverCache.at < DISCOVER_TTL) {
+    return discoverCache.data;
+  }
+  // lpinfo -v 会把 CUPS 自己的 DNS-SD 浏览跑满（约 4 秒），而结果与 avahi 高度重叠。
+  // 因此先只跑 avahi（约 1 秒）；avahi 一无所获时才补一次 lpinfo 兜底。
+  const [avahi, existing] = await Promise.all([avahiPrinters(), listPrinters().catch(() => [])]);
+  const lpinfo = avahi.length ? [] : await lpinfoDevices().catch(() => []);
+  const existingUris = new Set(existing.map((p) => p.deviceUri));
+  const candidates = [];
+
+  // 同一台物理打印机常同时广播 _ipp._tcp / _pdl-datastream._tcp / _printer._tcp，
+  // 按「地址 + 型号」合并成一张卡片，避免界面出现三条重复设备。
+  const RANK = { '_ipp._tcp': 0, '_ipps._tcp': 1, '_pdl-datastream._tcp': 2, '_printer._tcp': 3 };
+  const byDevice = new Map();
+  for (const p of avahi) {
+    const ip = p.address || p.host;
+    if (!ip) continue;
+    const key = `${ip}|${(p.makeModel || p.title || '').toLowerCase()}`;
+    const cur = byDevice.get(key);
+    const rank = RANK[p.service] ?? 9;
+    if (!cur) {
+      byDevice.set(key, { primary: p, entries: [p], rank });
+    } else {
+      cur.entries.push(p);
+      if (rank < cur.rank) { cur.primary = p; cur.rank = rank; }
+    }
+  }
+
+  for (const { primary, entries } of byDevice.values()) {
+    const ip = primary.address || primary.host;
+    const uris = [];
+    const push = (uri, label) => { if (!uris.some((u) => u.uri === uri)) uris.push({ uri, label }); };
+
+    for (const e of entries) {
+      const port = e.port || (e.service === '_ipp._tcp' || e.service === '_ipps._tcp' ? 631 : e.service === '_printer._tcp' ? 515 : 9100);
+      const rp = e.rp || '';
+      if (e.service === '_ipp._tcp' || e.service === '_ipps._tcp') {
+        if (rp) {
+          push(`ipp://${ip}:${port}/${rp}`, 'IPP（推荐）');
+          push(`ipps://${ip}:${port}/${rp}`, 'IPPS 加密');
+        }
+      } else if (e.service === '_pdl-datastream._tcp') {
+        push(`socket://${ip}:${port}`, 'Socket/9100 直连');
+      } else if (e.service === '_printer._tcp') {
+        push(`lpd://${ip}/${rp || 'BINARY_P1'}`, 'LPD 打印');
+      }
+    }
+    // IPP 存在时补一条裸流备选，老设备 IPP 不通时可切 sockets。
+    if (entries.some((e) => e.service === '_ipp._tcp' || e.service === '_ipps._tcp')) {
+      push(`socket://${ip}:9100`, 'Socket/9100 直连');
+    }
+    if (!uris.length) push(`socket://${ip}:${primary.port || 9100}`, 'Socket/9100 直连');
+
+    const pdl = (primary.pdl || '').toLowerCase();
+    const hasIpp = entries.some((e) => e.service === '_ipp._tcp' || e.service === '_ipps._tcp');
+    const suggestedModel = hasIpp
+      ? 'auto'
+      : (pdl.includes('pcl') ? 'drv:///sample.drv/generpcl.ppd' : 'auto');
+
+    candidates.push({
+      id: `dnssd-${ip}`,
+      title: primary.title,
+      makeModel: primary.makeModel || primary.title,
+      address: ip,
+      port: primary.port || 0,
+      service: primary.service,
+      services: entries.map((e) => e.service),
+      rp: primary.rp || '',
+      pdl: primary.pdl || '',
+      color: entries.some((e) => e.color),
+      duplex: entries.some((e) => e.duplex),
+      uris,
+      suggestedModel,
+      installed: uris.some((u) => existingUris.has(u.uri)),
+    });
+  }
+
+  // lpinfo 会把同一台网络打印机再列出 dnssd:// / lpd://<打印机主机名> 两种形式，
+  // 这些与 avahi 结果是同一设备，按主机名与型号做包含匹配后跳过。
+  const avahiKeys = new Set();
+  for (const p of avahi) {
+    for (const k of [p.host, p.makeModel, p.title]) {
+      if (!k) continue;
+      const norm = String(k).toLowerCase().replace(/\.local\.?$/, '').replace(/[^a-z0-9]/g, '');
+      if (norm.length >= 4) avahiKeys.add(norm);
+    }
+  }
+  const sameAsAvahi = (uri) => {
+    // URI 里的 %20 等转义与用户名大小写会干扰匹配，统一归一化后比较。
+    let norm = String(uri).toLowerCase().replace(/\.local\.?/g, '');
+    try { norm = decodeURIComponent(norm); } catch { /* 保持原样 */ }
+    norm = norm.replace(/[^a-z0-9]/g, '');
+    for (const k of avahiKeys) if (norm.includes(k)) return true;
+    return false;
+  };
+
+  for (const d of lpinfo) {
+    if (candidates.some((c) => c.uris.some((u) => u.uri === d.uri))) continue;
+    if (sameAsAvahi(d.uri)) continue;
+    candidates.push({
+      id: `uri-${Buffer.from(d.uri).toString('hex').slice(0, 24)}`,
+      title: d.uri.replace(/^[a-z]+:\/\//, ''),
+      makeModel: '',
+      address: '',
+      port: 0,
+      service: 'manual',
+      rp: '',
+      pdl: '',
+      color: false,
+      duplex: false,
+      uris: [{ uri: d.uri, label: '系统已识别' }],
+      suggestedModel: 'auto',
+      installed: existingUris.has(d.uri),
+    });
+  }
+
+  const result = { candidates, printers: existing, scannedAt: Date.now() };
+  discoverCache = { at: Date.now(), data: result };
+  return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* 作业                                                               */
+/* ------------------------------------------------------------------ */
+
+const JOB_ATTRS = [
+  'job-id', 'job-name', 'job-printer-uri', 'job-originating-user-name', 'job-state',
+  'job-state-reasons', 'job-state-message', 'job-k-octets', 'job-impressions',
+  'job-impressions-completed', 'job-media-sheets-completed', 'time-at-creation',
+  'time-at-processing', 'time-at-completed', 'job-printer-state-message',
+  'date-time-at-creation', 'copies', 'media', 'sides', 'number-up', 'page-ranges',
+  'job-originating-host-name', 'document-format',
+];
+
+function normalizeJob(group) {
+  const get = (n) => {
+    const e = group.attrs.get(n);
+    return e && e.values.length ? e.values[0] : undefined;
+  };
+  const getArr = (n) => {
+    const e = group.attrs.get(n);
+    return e ? e.values : [];
+  };
+  const stateCode = get('job-state');
+  const uri = get('job-printer-uri') || '';
+  const printer = decodeURIComponent(uri.split('/').pop() || '');
+  const t = (v) => (typeof v === 'number' ? v * 1000 : null);
+  return {
+    cupsId: get('job-id'),
+    cupsPrinter: printer,
+    title: get('job-name') || '(无标题)',
+    cupsUser: get('job-originating-user-name') || '',
+    cupsState: JOB_STATE[stateCode] || 'unknown',
+    cakesStateCode: stateCode,
+    stateReasons: getArr('job-state-reasons'),
+    stateMessage: get('job-state-message') || get('job-printer-state-message') || '',
+    kb: get('job-k-octets'),
+    impressions: get('job-impressions'),
+    impressionsCompleted: get('job-impressions-completed'),
+    sheetsCompleted: get('job-media-sheets-completed'),
+    createdAt: t(get('time-at-creation')),
+    processedAt: t(get('time-at-processing')),
+    completedAt: t(get('time-at-completed')),
+    copies: get('copies'),
+    media: get('media'),
+    sides: get('sides'),
+    numberUp: get('number-up'),
+    pageRanges: getArr('page-ranges'),
+    format: get('document-format') || '',
+  };
+}
+
+/** 列出作业。which: 'not-completed' | 'completed' | 'all' */
+export async function listJobs({ which = 'not-completed', limit = 0, printer } = {}) {
+  // CUPS 要求 Get-Jobs 必须带 printer-uri：查全部作业时用 printers 根 URI。
+  const printerUri = `ipp://localhost:631/printers/${printer ? encodeURIComponent(printer) : ''}`;
+  const attrs = [
+    ['printer-uri', 'uri', printerUri],
+    ['which-jobs', 'keyword', which],
+    ['requested-attributes', 'keyword', JOB_ATTRS, true],
+  ];
+  if (limit) attrs.push(['limit', 'integer', limit]);
+  const res = await ipp({
+    operationId: OPERATION['Get-Jobs'],
+    path: printer ? `/printers/${encodeURIComponent(printer)}` : '/printers/',
+    groups: [{ tag: 0x01, attrs: OPERATION_ATTRS(attrs) }],
+  });
+  if (res.statusCode >= 0x0400) throw new CupsError(`读取作业失败：${res.status}`, res.status);
+  return res.groups.filter((g) => g.tag === 0x02).map(normalizeJob).filter((j) => j.cupsId);
+}
+
+/** 读取单个作业。CUPS 的 Get-Job-Attributes 在 /jobs 上要求 job-uri，printer 可选但更稳妥。 */
+export async function getJob(cupsId) {
+  const res = await ipp({
+    operationId: OPERATION['Get-Job-Attributes'],
+    path: '/jobs/',
+    groups: [
+      {
+        tag: 0x01,
+        attrs: OPERATION_ATTRS([
+          ['job-uri', 'uri', `ipp://localhost:631/jobs/${cupsId}`],
+          ['requested-attributes', 'keyword', JOB_ATTRS, true],
+        ]),
+      },
+    ],
+  });
+  if (res.statusCode === 0x0406) return null;
+  if (res.statusCode >= 0x0400) throw new CupsError(`读取作业 ${cupsId} 失败：${res.status}`, res.status);
+  const g = res.groups.find((x) => x.tag === 0x02);
+  return g ? normalizeJob(g) : null;
+}
+
+/** 取消作业。 */
+export async function cancelJob(cupsId, { purge = false } = {}) {
+  const res = await ipp({
+    operationId: OPERATION['Cancel-Job'],
+    path: '/jobs/',
+    groups: [
+      {
+        tag: 0x01,
+        attrs: OPERATION_ATTRS([
+          ['job-uri', 'uri', `ipp://localhost:631/jobs/${cupsId}`],
+        ]),
+      },
+    ],
+  });
+  if (purge) await run('/usr/bin/cancel', ['-x', String(cupsId)]);
+  if (res.statusCode >= 0x0400 && res.statusCode !== 0x0407) {
+    throw new CupsError(`取消作业失败：${res.status}`, res.status);
+  }
+  return true;
+}
+
+/** 暂停/恢复/重打作业。 */
+export async function jobAction(cupsId, action) {
+  const op = { hold: 'Hold-Job', release: 'Release-Job', restart: 'Restart-Job' }[action];
+  if (!op) throw new CupsError(`未知作业操作：${action}`);
+  const res = await ipp({
+    operationId: OPERATION[op],
+    path: '/jobs/',
+    groups: [
+      {
+        tag: 0x01,
+        attrs: OPERATION_ATTRS([['job-uri', 'uri', `ipp://localhost:631/jobs/${cupsId}`]]),
+      },
+    ],
+  });
+  if (res.statusCode >= 0x0400) throw new CupsError(`作业操作失败：${res.status}`, res.status);
+  return true;
+}
+
+/** 提交打印作业。options 为已校验的 IPP 属性集合。 */
+export async function printJob({ printer, filePath, title, ippAttrs = [], user }) {
+  const attrs = OPERATION_ATTRS([
+    ['printer-uri', 'uri', `ipp://localhost:631/printers/${encodeURIComponent(printer)}`],
+    ['job-name', 'nameWithoutLanguage', title || path.basename(filePath)],
+    ['document-format', 'mimeMediaType', 'application/pdf'],
+  ]);
+  if (user) attrs.push(['requesting-user-name', 'nameWithoutLanguage', user]);
+  for (const a of ippAttrs) attrs.push(a);
+
+  const res = await ipp({
+    operationId: OPERATION['Print-Job'],
+    path: `/printers/${encodeURIComponent(printer)}`,
+    groups: [{ tag: 0x01, attrs }],
+    filePath,
+  });
+  if (res.statusCode === 0x0402 || res.statusCode === 0x0403) {
+    throw new CupsError('CUPS 拒绝该作业：需要管理员权限或打印机不允许提交作业。', res.status);
+  }
+  if (res.statusCode >= 0x0400) throw new CupsError(`提交打印失败：${res.status}`, res.status);
+  const jobId = first(res, 'job-id');
+  if (!jobId) throw new CupsError('CUPS 未返回作业号', res.status);
+  const unsupported = all(res, 'unsupported-attributes');
+  return { cupsId: jobId, status: res.status, unsupported };
+}
+
+/** 服务健康检查。 */
+export async function health() {
+  try {
+    await ipp({
+      operationId: OPERATION['CUPS-Get-Default'],
+      path: '/',
+      groups: [{ tag: 0x01, attrs: OPERATION_ATTRS([['requested-attributes', 'keyword', ['printer-name'], true]]) }],
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+export { LPSTAT, LPADMIN, LPINFO, LPOPTIONS };

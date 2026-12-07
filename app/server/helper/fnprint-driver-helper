@@ -1,0 +1,245 @@
+#!/bin/bash
+# 打印中心 · 驱动 filter 安装助手
+#
+# 用途：只有它能往 /usr/lib/cups/filter 写文件。CUPS 只从该目录启动 filter
+#       （把别的目录加进 FilterPath 会让 cupsd 直接启动失败），而应用服务以
+#       fnprint 身份运行，没有该目录的写权限。
+#
+# 安全边界：
+#   * 部署到 root 拥有的路径（/usr/local/lib/fnprint/），不被应用用户改写
+#   * sudoers 只允许 fnprint 执行本文件的绝对路径，不接受任意参数拼接
+#   * 源文件必须位于 /vol1/@appdata/fnprint/ 之内
+#   * 源文件必须是 ELF 可执行文件（脚本不许进 filter 目录）
+#   * 目标名必须以 fnp- 开头，因此永远不会覆盖 CUPS 自带的 filter
+#   * 目标已存在时只允许内容一致的情况
+#
+# 另外提供 grant-path：给运行用户授予「从 NAS 打开文件」所需的最小访问权
+#   * 只做 POSIX ACL，不动属主、不动权限位，随时可用 revoke-path 收回
+#   * 目录给 rx（可进入、可列目录），文件只给 r（可读，不可执行）
+#   * 路径必须是绝对路径且 /vol1 或 /vol2 之下，杜绝越界到 /etc /root
+set -u
+
+FILTER_DIR="/usr/lib/cups/filter"
+ALLOW_PREFIX="/vol1/@appdata/fnprint/"
+NAME_RE='^fnp-[a-z0-9][a-z0-9_-]{0,60}$'
+# 授权目标用户固定为应用运行用户。
+# 不能用 SUDO_USER：root 直接执行时它会变成 root，等于给 root 加 ACL，
+# 既没意义也会掩盖真实问题。这个值必须是不受调用方影响。
+RUN_USER="fnprint"
+
+log() { echo "[driver-helper] $*"; }
+die() { log "ERROR: $*"; exit 1; }
+
+[ "$(id -u)" = "0" ] || die "必须以 root 运行（通过 sudo 调用）"
+
+action="${1:-}"
+
+case "$action" in
+install-filter)
+    src="${2:-}"
+    dest="${3:-}"
+    [ -n "$src" ] || die "缺少源文件路径"
+    [ -n "$dest" ] || die "缺少目标名称"
+    [ -f "$src" ] || die "源文件不存在：$src"
+
+    real_src="$(readlink -f "$src" 2>/dev/null)" || die "无法解析源文件路径"
+    case "$real_src" in
+        "$ALLOW_PREFIX"*) ;;
+        *) die "源文件必须位于 $ALLOW_PREFIX 之内，实际：$real_src" ;;
+    esac
+
+    [[ "$dest" =~ $NAME_RE ]] || die "目标名称非法（需 fnp- 前缀）：$dest"
+
+    magic="$(head -c 4 "$real_src" | od -An -tx1 | tr -d ' \n')"
+    [ "$magic" = "7f454c46" ] || die "源文件不是 ELF 可执行文件（magic=$magic）"
+
+    target="${FILTER_DIR}/${dest}"
+    if [ -f "$target" ]; then
+        if [ "$(md5sum < "$real_src" | cut -d' ' -f1)" = "$(md5sum < "$target" | cut -d' ' -f1)" ]; then
+            log "filter 已存在且一致：$target"
+            exit 0
+        fi
+        die "目标已存在且内容不同，拒绝覆盖：$target"
+    fi
+
+    install -o root -g root -m 0755 "$real_src" "$target" || die "写入失败：$target"
+    log "已安装 filter：$target"
+    ;;
+remove-filter)
+    name="${2:-}"
+    [ -n "$name" ] || die "缺少目标名称"
+    [[ "$name" =~ $NAME_RE ]] || die "目标名称非法（需 fnp- 前缀）：$name"
+    target="${FILTER_DIR}/${name}"
+    [ -f "$target" ] || { log "filter 不存在：$target"; exit 0; }
+    rm -f "$target" && log "已移除 filter：$target"
+    ;;
+list-user-dirs)
+    # 服务以 fnprint 身份运行，读不到 /vol1 根目录，无法自己列出用户目录。
+    # 直连模式没有 X-Trim-Userid 头，就更没法拼出 /vol1/<uid>。
+    # 这里返回「有明确归属的用户目录」，供前端在直连时给出可点入口。
+    for vol in /vol1 /vol2; do
+        [ -d "$vol" ] || continue
+        for d in "$vol"/*; do
+            n="$(basename "$d")"
+            [[ "$n" =~ ^[0-9]+$ ]] || continue
+            [ -d "$d" ] || continue
+            echo "$d"
+        done
+    done
+    ;;
+list-filters)
+    ls -1 "$FILTER_DIR" 2>/dev/null | grep -E '^fnp-' || true
+    ;;
+apt-install)
+    # 驱动包必须用发行版的包管理器安装，不能手工拷贝二进制：
+    # 这些 filter 依赖同包里的 .so（如 libescpr.so.1）和别的运行时库，
+    # 而且 CUPS 只认 /usr/lib/cups/driver 下的 driver 程序和
+    # /usr/share/cups/model（或 drv 描述）里的 PPD。
+    # 手抄文件的结果是「filter 找不到库」或「lpinfo -m 里看不到型号」。
+    pkg="${2:-}"
+    [ -n "$pkg" ] || die "缺少软件包名"
+    # 白名单式校验：只允许 printer-driver-* 形式的包名，避免被当成任意 root 执行入口
+    [[ "$pkg" =~ ^printer-driver-[a-z0-9][a-z0-9-]{0,40}$ ]] || die "只允许安装 printer-driver-* 软件包：$pkg"
+    # packagekitd（桌面后台更新）会长期持有 dpkg 锁。不要自己轮询锁文件——
+    # 它经常只是「打开着」而不释放，白等到超时。apt 自带锁等待机制，
+    # 交给它等更可靠。
+    log "apt-get install ${pkg}"
+    DEBIAN_FRONTEND=noninteractive apt-get \
+        -o DPkg::Lock::Timeout=240 \
+        install -y --no-install-recommends "$pkg" 2>&1 | tail -25
+    rc=${PIPESTATUS[0]}
+    log "apt-get 退出码 ${rc}"
+    exit "$rc"
+    ;;
+apt-remove)
+    pkg="${2:-}"
+    [ -n "$pkg" ] || die "缺少软件包名"
+    [[ "$pkg" =~ ^printer-driver-[a-z0-9][a-z0-9-]{0,40}$ ]] || die "只允许卸载 printer-driver-* 软件包：$pkg"
+    log "apt-get remove ${pkg}"
+    DEBIAN_FRONTEND=noninteractive apt-get \
+        -o DPkg::Lock::Timeout=240 \
+        remove -y "$pkg" 2>&1 | tail -10
+    exit "${PIPESTATUS[0]}"
+    ;;
+grant-path)
+    # 给运行用户授予「从 NAS 打开文件」所需的最小访问权。
+    #
+    # 关键：fnOS 的 /vol1、/vol2 是 btrfs + trimacl（Trim-ACL 模型），
+    # POSIX ACL 在这些目录上会被内核屏蔽（setfacl 返回 0 但不生效），
+    # 必须用 /usr/trim/bin/trimacl 的 trim ACL 语法：
+    #     trimacl -m a:u:<uid>:<perms>:<inherit> <path>
+    # perms 用 rwx 子集；inherit 用 s(自身) f(文件) d(目录) 组合——
+    # 省略继承标记会报 invalid modify param，这是最容易踩的坑。
+    target="${2:-}"
+    kind="${3:-auto}"
+    [ -n "$target" ] || die "缺少路径"
+    case "$target" in
+        /vol1/*|/vol2/*) ;;
+        *) die "只允许 /vol1 或 /vol2 之下的路径：$target" ;;
+    esac
+    real="$(readlink -f "$target" 2>/dev/null)" || die "无法解析路径：$target"
+    [ -e "$real" ] || die "路径不存在：$real"
+    case "$real" in
+        /vol1/*|/vol2/*) ;;
+        *) die "解析后落到允许范围之外：$real" ;;
+    esac
+    case "$real" in
+        /vol1|/vol2) die "拒绝在存储根目录上授权：$real" ;;
+    esac
+
+    if [ "$kind" = "auto" ]; then
+        if [ -d "$real" ]; then kind="dir"; else kind="file"; fi
+    fi
+    uid="$(id -u "$RUN_USER")" || die "找不到用户 $RUN_USER"
+
+    if [ "$kind" = "dir" ]; then
+        # 目录：能进能列，并让新建子项继承（sfd）
+        perms="rx"
+        inherit="sfd"
+    else
+        # 文件：只读，不继承（文件的 ACE 不需要向下传播）
+        perms="r"
+        inherit="s"
+    fi
+
+    acl_type="$(/usr/trim/bin/trimacl "$real" 2>/dev/null | grep -oE 'Type: [A-Za-z-]+' | head -1 | sed 's/Type: //')"
+    if [ "$acl_type" = "Trim-ACL" ]; then
+        /usr/trim/bin/trimacl -m "a:u:${uid}:${perms}:${inherit}" "$real" || die "trimacl 失败：$real"
+    elif [ "$acl_type" = "Posix-ACL" ]; then
+        # 非 /vol* 的普通文件系统（ext4/xfs 等）走 POSIX ACL
+        if [ "$kind" = "dir" ]; then
+            setfacl -m "u:${RUN_USER}:r-x" "$real" || die "setfacl 失败：$real"
+            setfacl -m "d:u:${RUN_USER}:r-x" "$real" 2>/dev/null || true
+        else
+            setfacl -m "u:${RUN_USER}:r--" "$real" || die "setfacl 失败：$real"
+        fi
+    else
+        die "无法识别 $real 的 ACL 类型（trimacl 输出异常）"
+    fi
+
+    log "已授权 ${RUN_USER}(${uid}) ${perms} → $real"
+    ;;
+revoke-path)
+    target="${2:-}"
+    [ -n "$target" ] || die "缺少路径"
+    real="$(readlink -f "$target" 2>/dev/null)" || { log "路径不存在，跳过：$target"; exit 0; }
+    [ -e "$real" ] || { log "路径不存在，跳过：$real"; exit 0; }
+    uid="$(id -u "$RUN_USER")"
+    acl_type="$(/usr/trim/bin/trimacl "$real" 2>/dev/null | grep -oE 'Type: [A-Za-z-]+' | head -1 | sed 's/Type: //')"
+    if [ "$acl_type" = "Trim-ACL" ]; then
+        # ACE 列表形如：
+        #   1 <allow> owner permset:...
+        #   2 <allow> uid:950 permset:rx inherit:self,file,dir
+        # 每删一条，后面的序号会整体前移，所以每轮只取「第一个匹配的序号」，
+        # 删完重新解析，直到没有该 uid 的 ACE 为止。
+        guard=0
+        while [ "$guard" -lt 64 ]; do
+            guard=$((guard + 1))
+            idx="$(/usr/trim/bin/trimacl "$real" 2>/dev/null | awk -v u="uid:${uid} " '
+                /^[[:space:]]*[0-9]+ </ {
+                    n = $1
+                    if (index($0, u) > 0) { print n; exit }
+                }' | tr -d '<')"
+            [ -n "$idx" ] || break
+            /usr/trim/bin/trimacl -x "$idx" "$real" >/dev/null 2>&1 || break
+        done
+    else
+        setfacl -x "u:${RUN_USER}" "$real" 2>/dev/null || true
+        setfacl -x "d:u:${RUN_USER}" "$real" 2>/dev/null || true
+    fi
+    log "已收回 ${RUN_USER} 的授权 → $real"
+    ;;
+can-read)
+    target="${2:-}"
+    [ -n "$target" ] || die "缺少路径"
+    if runuser -u "$RUN_USER" -- test -r "$target" 2>/dev/null; then
+        log "可读：$target"
+    else
+        log "不可读：$target"
+        exit 1
+    fi
+    ;;
+export-ppd)
+    # 把 /etc/cups/ppd/<name>.ppd 复制到应用数据目录，让 fnprint 能读。
+    # 为什么需要：PPD 是 `root lp 0640`，fnprint 不在 lp 组时读不到；
+    # 而「打印效果预览」必须用真 PPD 喂 pdftopdf 才能算出正确排布。
+    # 用复制而不是加组，是为了不依赖系统组变更（加组要重新登录才生效）。
+    name="${2:-}"
+    [ -n "$name" ] || die "缺少打印机名称"
+    [[ "$name" =~ ^[A-Za-z0-9_.-]{1,60}$ ]] || die "打印机名称非法：$name"
+    src_ppd="/etc/cups/ppd/${name}.ppd"
+    [ -f "$src_ppd" ] || die "PPD 不存在：$src_ppd"
+    out_dir="/vol1/@appdata/fnprint/ppd"
+    mkdir -p "$out_dir" || die "无法创建 $out_dir"
+    out_ppd="${out_dir}/${name}.ppd"
+    install -m 0644 "$src_ppd" "$out_ppd" || die "写入失败：$out_ppd"
+    chown fnprint "$out_ppd" 2>/dev/null || true
+    chgrp AppUsers "$out_ppd" 2>/dev/null || true
+    chmod 0644 "$out_ppd"
+    log "已导出 PPD：$out_ppd"
+    echo "$out_ppd"
+    ;;
+*)
+    die "支持的操作：install-filter | remove-filter | list-filters | apt-install | apt-remove | grant-path <path> [dir|file] | revoke-path <path> | can-read <path> | export-ppd <printer>"
+    ;;
+esac
