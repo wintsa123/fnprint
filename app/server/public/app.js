@@ -523,7 +523,7 @@ function renderFiles() {
  *
  * 取消勾选「打印效果」则退化为原样渲染（看内容用）。
  */
-async function openFilePreview(f) {
+async function openFilePreview(f, fixedOpts = null) {
   const body = $('#previewBody');
   const title = $('#previewName');
   const sizeEl = $('#previewSize');
@@ -537,12 +537,19 @@ async function openFilePreview(f) {
     page: 1,
     pages: 1,
     imposed: $('#previewImposed').checked,
+    // 历史作业预览时用作业当时保存的参数，而不是当前面板上的值，
+    // 否则看到的是"现在这么打"而不是"当时那么打"。
+    opts: fixedOpts,
     loading: false,
     zoom: 1,
     fit: true,
     x: 0,
     y: 0,
   };
+  if (fixedOpts) {
+    $('#previewImposed').checked = true;
+    state.preview.imposed = true;
+  }
   resetViewer();
   syncPreviewToolbar();
 
@@ -566,9 +573,11 @@ function previewQuery(page) {
   qs.set('full', '1');
   qs.set('page', String(page));
   qs.set('t', String(p.file.createdAt || 0));
-  const o = collectOptions();
-  if (p.imposed && printer) {
-    qs.set('printer', printer.name);
+  const o = p.opts || collectOptions();
+  if (p.imposed) {
+    // 历史作业自带打印机名；实时预览用当前选中的那台。
+    if (p.opts && p.opts._printer) qs.set('printer', p.opts._printer);
+    else if (printer) qs.set('printer', printer.name);
     if (o.paper) qs.set('paper', o.paper);
     if (o.numberUp) qs.set('numberUp', o.numberUp);
     if (o.sides) qs.set('sides', o.sides);
@@ -1836,6 +1845,13 @@ function jobNode(j, compact = false) {
     }));
   }
   if (compact && j.files?.length) {
+    // 历史作业预览：用作业当时保存的打印参数重算，看到的是"当时那么打"的样子
+    if (j.files[0].kind && j.files[0].kind !== 'unknown') {
+      actions.push(el('button', {
+        class: 'btn sm', text: '预览',
+        onclick: () => previewHistoryJob(j),
+      }));
+    }
     actions.push(el('button', {
       class: 'btn sm', text: '重新打印',
       onclick: () => reprint(j.id),
@@ -1861,6 +1877,15 @@ async function cancelJob(id) {
     toast('已取消', 'ok');
     await loadJobs();
   } catch (err) { toast(err.message, 'err'); }
+}
+
+async function previewHistoryJob(j) {
+  const f = j.files && j.files[0];
+  if (!f) return;
+  // 作业里存的 options 少两项：printer 在顶层，页码范围可能为空。
+  // 补成一个自洽的参数对象，交给预览链路。
+  const opts = { ...(j.options || {}), _printer: j.printer };
+  await openFilePreview(f, opts);
 }
 
 async function reprint(id) {

@@ -24,7 +24,7 @@ const SOCKET_PATH = process.env.SOCKET_PATH || path.join(process.env.TRIM_APPDES
 const DIRECT_PORT = Number(process.env.FNPRINT_DIRECT_PORT || 0);
 const MAX_UPLOAD = Number(process.env.FNPRINT_MAX_UPLOAD || 4 * 1024 * 1024 * 1024);
 
-const VERSION = '0.2.6';
+const VERSION = '0.2.7';
 
 /** 终态：这些状态下的作业不可能再被取消/暂停/恢复。 */
 const TERMINAL_STATUS = ['completed', 'canceled', 'failed'];
@@ -1656,9 +1656,20 @@ function serveStatic(req, res, url) {
   }
   const ext = path.extname(target).toLowerCase();
   const mime = MIME_STATIC[ext] || 'application/octet-stream';
+
+  // 升级后必须立刻拿到新的 app.js。
+  // 原来给了 public, max-age=300，用户装完新版点开还是旧界面，
+  // 会出现"勾了证件模式但请求里根本没这个参数"这种诡异现象。
+  // 改成 no-cache + 内容指纹 ETag：没变就走 304 不重传，变了立刻生效。
+  const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+  if (req.headers['if-none-match'] === etag) {
+    res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache' });
+    return res.end();
+  }
   return send(res, 200, fs.readFileSync(target), {
     'Content-Type': mime,
-    'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=300',
+    'Cache-Control': ext === '.html' ? 'no-store' : 'no-cache',
+    ETag: etag,
   });
 }
 

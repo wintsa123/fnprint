@@ -279,42 +279,139 @@ ph = int(round(target_h_mm / MM * dpi))
 margin = int(round(margin_mm / MM * dpi))
 
 # 证件类输入（身份证/银行卡/护照）的专门处理。
-# 这类图通常是手机翻拍件：底纹是 220~245 的浅灰蓝，光照不均，边缘偏软。
-# 直接送激光打印机有两个后果：
-#   1. 浅底纹在半色调里落成稀疏墨点 → 整张灰蒙蒙，看起来"特别黑"
-#   2. 150dpi 嵌图被 600dpi 引擎放大 4 倍 → 笔画发虚，看起来"模糊"
-# 处理顺序按影响从大到小排：先抹平光照，再压白点，最后锐化。
+#
+# 这类图通常是手机翻拍件，比普通图片多三个麻烦：
+#   1. 卡片外还有一圈桌面/纸张背景，直接印出来就是两片黑块
+#   2. 卡片内是防伪网纹（周期 3~4px，灰度 140~200），激光半色调把它
+#      落成稀疏墨点 —— 用户看到的就是"整张发灰、还有细网格"
+#   3. 有效分辨率往往只有 150dpi 左右，笔画发虚
+#
+# 处理顺序按影响从大到小：先裁掉卡外背景，再去网纹，最后拉对比 + 锐化。
 if docmode == "certificate":
     import numpy as np
     from PIL import ImageFilter
 
-    def _flatten(im):
-        g = im.convert("L")
+    def _card_crop(a, dark=115, cap=0.06, inset=0.04):
+        """裁掉卡片外的拍摄背景，以及卡片自身的暗边框。
+
+        翻拍件里卡片外面还有桌面/白纸，那部分印出来就是几片实心黑块。
+        判据分两层：先按"非白外接框"求范围，再从四边往里跳过硬投影
+        （卡片边缘的阴影，灰度 60~90，卡片本体最暗也在 125 以上）。
+        最后按 inset 再往里收一圈 —— 复印件里卡片本身的边框也是暗的，
+        不收的话成品四周会留一圈黑框。
+        """
+        H, W = a.shape
+        mx, my = int(W * cap), int(H * cap)
+
+        def walk(line, limit):
+            i = 0
+            while i < limit and line[i] < dark:
+                i += 1
+            return i
+
+        t = walk(a[:, W // 2], my)
+        b = walk(a[::-1, W // 2], my)
+        l = walk(a[H // 2, :], mx)
+        r = walk(a[H // 2, ::-1], mx)
+
+        d = a < 246
+        rows = np.where(d.any(axis=1))[0]
+        cols = np.where(d.any(axis=0))[0]
+        y0 = max(int(rows.min()) if len(rows) else 0, t)
+        y1 = min((int(rows.max()) + 1) if len(rows) else H, H - b)
+        x0 = max(int(cols.min()) if len(cols) else 0, l)
+        x1 = min((int(cols.max()) + 1) if len(cols) else W, W - r)
+        if x1 - x0 < 40 or y1 - y0 < 40:
+            return 0, 0, W, H
+        dx = int((x1 - x0) * inset)
+        dy = int((y1 - y0) * inset)
+        return x0 + dx, y0 + dy, x1 - dx, y1 - dy
+
+    def _flatten(g):
+        """光照均匀化：估出整卡明暗分布再除回去。"""
         a = np.asarray(g).astype(np.float32)
-        # 光照不均：用大半径模糊估背景亮度，除回去。
-        # 半径取图宽的 1/8，比证件本身大，不会被内容带偏。
-        r = max(20, int(im.width / 8))
-        bg = np.asarray(g.filter(ImageFilter.GaussianBlur(radius=r))).astype(np.float32)
-        bg[bg < 8] = 8
-        a = np.clip(a / bg * 205.0, 0, 255)
-        return a
+        r = max(50, g.width // 5)
+        base = np.asarray(g.filter(ImageFilter.GaussianBlur(radius=r))).astype(np.float32)
+        base[base < 10] = 10
+        return np.clip(a / base * 250.0, 0, 255)
 
-    def _levels(a):
-        # 白点压到 208：证件底纹、纸黄、反光统统打纯白，不给半色调留噪点。
-        # 黑点放在 42：文字本来就在 30 以下，压完更实，同时保住照片暗部层次。
-        a = np.clip((a - 42.0) * (255.0 / (208.0 - 42.0)), 0, 255)
-        # 软阈值把"接近白"直接打纯白。光照均匀化会把部分区域除到 255 以上，
-        # 锐化之后那些边界会变成稀疏噪点（实测整块斑驳）。232 以上直接归零，
-        # 下方留 12 级过渡带，避免出现生硬的白色轮廓线。
-        hi = 232.0
-        a[a > hi] = 255.0
-        band = (a > hi - 12) & (a <= hi)
-        a[band] = hi + (a[band] - (hi - 12)) * (255.0 - hi) / 12.0
-        return a
+    def _kill_texture(a, size=19, k_ratio=0.62, k_cap=120.0, k_floor=16.0):
+        """用「局部最大值 - 自适应阈值」干掉防伪网纹。
 
-    def _unsharp(im):
-        # 翻拍件边缘偏软；radius 小一点只提局部对比，不产生白边。
-        return im.filter(ImageFilter.UnsharpMask(radius=1.5, percent=150, threshold=2))
+        取每个像素周围 size x size 窗口的最亮与最暗，两者之差是这个
+        窗口的局部动态范围：
+
+          - 底纹区：最亮接近白、最暗是网纹线，范围小（几十级）
+          - 文字区：最亮是纸白、最暗是笔画，范围大（一百多级）
+
+        阈值 K 按范围自适应。范围小就多打白（吃掉网纹），范围大就保守
+        （保住笔画和照片）。固定 K 要么网纹留残留，要么把照片打成白块。
+        """
+        ui = a.astype(np.uint8)
+        gmax = np.asarray(Image.fromarray(ui).filter(ImageFilter.MaxFilter(size=size))).astype(np.float32)
+        gmin = np.asarray(Image.fromarray(ui).filter(ImageFilter.MinFilter(size=size))).astype(np.float32)
+        rng = np.maximum(0.0, gmax - gmin)
+        K = np.clip(rng * k_ratio, k_floor, k_cap)
+        return np.where(a > (gmax - K), 255.0, a)
+
+    def _levels(a, lo=150.0, hi=240.0):
+        """只抬浅色，中低频（照片中间调）保留。"""
+        out = a.copy()
+        out[out > hi] = 255.0
+        band = (out > lo) & (out <= hi)
+        out[band] = 255.0 * (out[band] - lo) / (hi - lo)
+        return np.clip(out, 0, 255)
+
+    def _box_mean(a, r):
+        """积分图求方框均值，O(n) 而不是 O(n*r^2)。"""
+        p = np.pad(a, ((r, r), (r, r)), mode="edge")
+        ii = np.pad(p.cumsum(0).cumsum(1), ((1, 0), (1, 0)), mode="constant")
+        k = 2 * r + 1
+        s = ii[k:, k:] - ii[:-k, k:] - ii[k:, :-k] + ii[:-k, :-k]
+        return s[: a.shape[0], : a.shape[1]] / (k * k)
+
+    def _despeckle(a, r=2, min_ratio=0.28):
+        """扫掉孤立墨点。
+
+        笔画是连续的，一个 5x5 窗口里暗像素密集；网纹残留是零散的点，
+        窗口里暗像素很少。低于阈值直接打白，笔画不受影响。
+        """
+        ink = (a < 128).astype(np.float32)
+        dens = _box_mean(ink, r)
+        return np.where((ink > 0) & (dens < min_ratio), 255.0, a)
+
+    def _blank_zone(a, r=15, ink_thresh=0.10, grey=150.0):
+        """空白区强化。
+
+        证件左右两侧只有网纹、没有内容。这类区域的特征是"大窗口内
+        几乎没有笔画"，那就把里面的中间灰全打白。文字和照片周围暗像素
+        密集，不会被误伤。
+        """
+        ink = (a < 110).astype(np.float32)
+        dens = _box_mean(ink, r)
+        flat = dens < ink_thresh
+        return np.where(flat & (a > grey), 255.0, a)
+
+    def _certificate(g):
+        a = np.asarray(g).astype(np.float32)
+        x0, y0, x1, y1 = _card_crop(a)
+        g = g.crop((x0, y0, x1, y1))
+        a = _flatten(g)
+        a = _kill_texture(a)
+        a = _levels(a)
+        a = _despeckle(a)
+        a = _blank_zone(a)
+        im = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8), "L")
+        im = im.filter(ImageFilter.UnsharpMask(radius=1.2, percent=100, threshold=3))
+        # 裁切后最外圈可能还剩一圈卡片投影，直接压白，省得成品带黑边
+        W, H = im.size
+        edge = max(2, int(min(W, H) * 0.008))
+        arr = np.asarray(im).astype(np.uint8)
+        arr[:edge, :] = 255
+        arr[-edge:, :] = 255
+        arr[:, :edge] = 255
+        arr[:, -edge:] = 255
+        return Image.fromarray(arr, "L")
 
 frames = []
 for src in srcs:
@@ -327,8 +424,7 @@ for src in srcs:
     else:
         im = im.convert("RGB")
     if docmode == "certificate":
-        a = _levels(_flatten(im))
-        im = _unsharp(Image.fromarray(a.astype(np.uint8), "L").convert("RGB"))
+        im = _certificate(im.convert("L")).convert("RGB")
     frames.append(im)
 
 pages = []
