@@ -24,7 +24,10 @@ const SOCKET_PATH = process.env.SOCKET_PATH || path.join(process.env.TRIM_APPDES
 const DIRECT_PORT = Number(process.env.FNPRINT_DIRECT_PORT || 0);
 const MAX_UPLOAD = Number(process.env.FNPRINT_MAX_UPLOAD || 4 * 1024 * 1024 * 1024);
 
-const VERSION = '0.2.1';
+const VERSION = '0.2.2';
+
+/** 终态：这些状态下的作业不可能再被取消/暂停/恢复。 */
+const TERMINAL_STATUS = ['completed', 'canceled', 'failed'];
 // 网关不剥前缀，socket 上收到的路径是 /app/fnprint/...，这里统一去掉。
 const BASE_PREFIX = (process.env.GATEWAY_PREFIX || '/app/fnprint').replace(/\/+$/, '');
 
@@ -881,6 +884,11 @@ async function handleApi(req, res, url, auth) {
   if (seg[0] === 'jobs' && seg[2] === 'cancel' && method === 'POST') {
     const job = store.getStoredJob(seg[1]);
     if (!job) return fail(res, 404, '作业不存在');
+    // 已经结束的作业再点一次"取消"是正常操作（用户连点/页面没刷新），
+    // 幂等返回成功，不要弹红字。
+    if (TERMINAL_STATUS.includes(job.status)) {
+      return json(res, 200, { ok: true, already: true, status: job.status });
+    }
     if (!job.cupsId) return fail(res, 409, '作业尚未提交到 CUPS');
     await cups.cancelJob(job.cupsId);
     store.updateStoredJob(job.id, { status: 'canceled', message: '已取消', updatedAt: Date.now() });
@@ -1293,7 +1301,9 @@ async function runJob(jobId, metas, printer, options) {
       filePath: merged,
       title: options.title || metas.map((m) => m.name).join(' + '),
       ippAttrs: built.attrs,
-      user: process.env.TRIM_RUN_USERNAME || undefined,
+      // 不要用 TRIM_RUN_USERNAME：root 模式下降权后它仍指向 root，
+      // 作业会被记到 root 名下，之后 Cancel-Job 的 @OWNER 校验必然失败（HTTP 401）。
+      // 交给 cups.printJob 用真实进程用户（os.userInfo().username）。
     });
 
     store.updateStoredJob(jobId, {

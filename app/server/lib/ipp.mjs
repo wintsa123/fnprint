@@ -404,7 +404,15 @@ export function ippRequest({ socketPath, host = '127.0.0.1', port = 631, path = 
       res.on('end', () => {
         const raw = Buffer.concat(chunks);
         if (res.statusCode !== 200) {
-          return reject(Object.assign(new Error(`CUPS HTTP ${res.statusCode}`), { httpStatus: res.statusCode, body: raw.toString('utf8').slice(0, 400) }));
+          const hint = {
+            401: '打印服务拒绝了请求：操作需要身份校验（缺少 requesting-user-name 或权限不足）',
+            403: '打印服务拒绝了请求：没有操作该打印机的权限',
+            404: '打印服务找不到目标作业或打印机',
+            426: '打印服务要求升级协议版本（IPP 版本不匹配）',
+            500: '打印服务内部错误',
+            503: '打印服务暂时不可用',
+          }[res.statusCode] || `打印服务返回 HTTP ${res.statusCode}`;
+          return reject(Object.assign(new Error(hint), { httpStatus: res.statusCode, body: raw.toString('utf8').slice(0, 400) }));
         }
         try {
           resolve(decodeResponse(raw));

@@ -368,6 +368,94 @@ curl "http://127.0.0.1:8099/api/state?token=$TOKEN"
 | POST | `/api/login` | 直连模式令牌登录（写 Cookie） |
 | GET | `/healthz` | 健康检查 |
 
+### 作业取消报 `CUPS HTTP 401`（0.2.2 修复）
+
+界面点「取消」返回 `{"ok":false,"error":"CUPS HTTP 401"}`。根因不在权限本身，而在**请求没有声明身份**。
+
+CUPS 的 `cupsd.conf` 里，取消作业受这一条约束：
+
+```xml
+<Limit Cancel-Job CUPS-Authenticate-Job>
+  Require user @OWNER @SYSTEM
+  Order deny,allow
+</Limit>
+```
+
+`@OWNER` 的判定依据是 IPP 请求里的 **`requesting-user-name` 属性**，不是连接凭据（不是 unix socket 的 peer uid）。
+请求缺这个属性时，CUPS 无从比对，直接回 `client-error-not-authenticated`（IPP `0x0400`），
+`ipp.mjs` 把它映射成 HTTP 401 抛给界面。
+
+用 ipptool 做的对照实验（作业 58，owner 是 root）：
+
+```
+root     Cancel-Job（不带 requesting-user-name）→ successful-ok
+fnprint  Cancel-Job（不带 requesting-user-name）→ client-error-not-authenticated
+fnprint  Cancel-Job（带 requesting-user-name）  → 通过授权，只剩作业状态检查
+```
+
+于是有两处需要同时修：
+
+**1. `app/server/lib/cups.mjs`：受 `@OWNER/@SYSTEM` 限制的操作必须带身份。**
+
+```js
+const RUN_USER = (() => {
+  const override = String(process.env.FNPRINT_CUPS_USER || '').trim();
+  if (override) return override;
+  try { const u = os.userInfo().username; if (u) return u; } catch {}
+  return String(process.env.TRIM_USERNAME || '').trim() || 'fnprint';
+})();
+
+const OPERATION_ATTRS = (extra = [], { identify = false } = {}) => [
+  ['attributes-charset', 'charset', 'utf-8'],
+  ['attributes-natural-language', 'naturalLanguage', 'zh-cn'],
+  ...(identify ? [['requesting-user-name', 'nameWithoutLanguage', RUN_USER]] : []),
+  ...extra,
+];
+```
+
+`cancelJob()` / `jobAction()`（Hold/Release/Restart）都传 `{ identify: true }`。
+
+**2. `app/server/server.mjs`：作业归属改用真实进程用户，而不是环境变量。**
+
+原代码是 `user: process.env.TRIM_RUN_USERNAME`。在 `run-as=root` 形态下，服务是这样起来的：
+
+```
+root  runuser -u fnprint -- env ... node server.mjs
+      └─ fnprint  node server.mjs
+```
+
+`TRIM_RUN_USERNAME` 记录的是**启动脚本的执行者**（root），而不是降权后真正跑服务的用户。
+实测该变量为 `TRIM_USERNAME=fnprint` 但 `TRIM_RUN_USERNAME=root`、`TRIM_RUN_UID=0`，
+结果所有作业都被记到 `root` 名下：
+
+```
+Brother_HL-2250DN_series-58  root     60416  Mon Dec 7 17:15:01 2026   ← 修前
+FNPCHK-62                    fnprint   3072  Mon Dec 7 17:28:10 2026   ← 修后
+```
+
+所以现在把 `user` 参数省掉，交给 `printJob()` 默认用 `os.userInfo().username`。
+
+> 附带结论：`fnprint` 在 `lpadmin` 组里，而 CUPS 的 `SystemGroup` 是 `root lpadmin`，
+> 因此 fnprint 本身属于 `@SYSTEM`。只要请求带上身份属性，它不仅能取消自己的作业，
+> 也能取消升级前留在队列里的 `root` 名下旧作业。
+
+### 错误信息不再把 IPP 状态码直接抛给界面
+
+0.2.2 之前用户会看到 `client-error-not-possible` 或 `CUPS HTTP 401` 这种字样。现在：
+
+| IPP 状态 | 界面提示 |
+| --- | --- |
+| `0x0402` | 没有操作权限（需要管理员） |
+| `0x0403` | 身份校验未通过（缺少或错误的用户名） |
+| `0x0404` + Restart-Job | 只能重新打印已经结束的作业；当前作业仍在队列中，无需重打 |
+| `0x0404` / `0x0406` + Cancel-Job | 作业已结束，无需取消 |
+| `0x0503` | 打印机暂时不可用 |
+
+并且重复取消改成幂等：作业已处于 `completed / canceled / failed` 时，
+`POST /api/jobs/:id/cancel` 直接返回 `{ok:true, already:true, status:"canceled"}`，
+用户连点两次不会看到红字。
+
+
 ## 已知限制
 
 - **不自己改文件权限**。想打印 NAS 上的文件，必须先在应用设置里授权目录；应用不会也不能绕过这一步。

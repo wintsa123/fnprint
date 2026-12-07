@@ -3,6 +3,7 @@
 // 驱动解析与错误信息，必要时回退到 CUPS-Add-Modify-Printer）。
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -22,6 +23,33 @@ export class CupsError extends Error {
     this.name = 'CupsError';
     this.detail = detail;
   }
+}
+
+/**
+ * 把 CUPS 的 IPP 状态码翻成用户能理解的说法。
+ * 原来的实现直接把 `client-error-not-possible` 或 `CUPS HTTP 401` 抛给界面，
+ * 用户看到只会以为是应用坏了——实际上多半是"作业已结束"这种正常情况。
+ */
+const IPP_HINTS = {
+  0x0401: '请求参数不被打印机接受',
+  0x0402: '没有操作权限（需要管理员）',
+  0x0403: '身份校验未通过（缺少或错误的用户名）',
+  0x0404: '当前状态下无法执行该操作（作业可能已结束或已完成）',
+  0x0405: '该操作不受支持',
+  0x0406: '作业或打印机不存在',
+  0x0407: '作业已被取消或已结束',
+  0x0408: '目标已存在',
+  0x040a: '该作业已被系统处理，无法中断',
+  0x0501: '打印机内部错误',
+  0x0502: '打印机服务暂时不可用',
+  0x0503: '打印机暂时不可用',
+  0x0504: '打印机无响应',
+};
+
+function ippHint(code) {
+  if (code === undefined || code === null) return '';
+  const h = IPP_HINTS[code];
+  return h ? `（${h}）` : '';
 }
 
 /** 选择与 cupsd 通信的方式：优先本机 Unix Socket。 */
@@ -50,9 +78,31 @@ async function run(cmd, args, { timeout = 30000 } = {}) {
   }
 }
 
-const OPERATION_ATTRS = (extra = []) => [
+/**
+ * CUPS 的 @OWNER 校验看的是请求里的 requesting-user-name 属性，不是连接凭据。
+ * 受 @OWNER/@SYSTEM 限制的操作（Cancel-Job / Hold-Job / Release-Job /
+ * Restart-Job …）如果缺这个属性，CUPS 直接回 client-error-not-authenticated，
+ * 在 HTTP 层就是 401。
+ *
+ * 必须用真实执行用户（os.userInfo().username），不能用
+ * process.env.TRIM_RUN_USERNAME：本应用里该变量记录的是启动脚本的执行者
+ * （root 模式降权前是 root），而降权后的服务进程实际是 fnprint。
+ * 用错会让作业被记到 root 名下，取消时 @OWNER 校验永远不通过。
+ */
+const RUN_USER = (() => {
+  const override = String(process.env.FNPRINT_CUPS_USER || '').trim();
+  if (override) return override;
+  try {
+    const u = os.userInfo().username;
+    if (u) return u;
+  } catch { /* 极端受限环境取不到 */ }
+  return String(process.env.TRIM_USERNAME || '').trim() || 'fnprint';
+})();
+
+const OPERATION_ATTRS = (extra = [], { identify = false } = {}) => [
   ['attributes-charset', 'charset', 'utf-8'],
   ['attributes-natural-language', 'naturalLanguage', 'zh-cn'],
+  ...(identify ? [['requesting-user-name', 'nameWithoutLanguage', RUN_USER]] : []),
   ...extra,
 ];
 
@@ -726,7 +776,7 @@ export async function getJob(cupsId) {
   return g ? normalizeJob(g) : null;
 }
 
-/** 取消作业。 */
+/** 取消作业。Cancel-Job 受 @OWNER/@SYSTEM 限制，必须带 requesting-user-name。 */
 export async function cancelJob(cupsId, { purge = false } = {}) {
   const res = await ipp({
     operationId: OPERATION['Cancel-Job'],
@@ -734,20 +784,26 @@ export async function cancelJob(cupsId, { purge = false } = {}) {
     groups: [
       {
         tag: 0x01,
-        attrs: OPERATION_ATTRS([
-          ['job-uri', 'uri', `ipp://localhost:631/jobs/${cupsId}`],
-        ]),
+        attrs: OPERATION_ATTRS(
+          [['job-uri', 'uri', `ipp://localhost:631/jobs/${cupsId}`]],
+          { identify: true },
+        ),
       },
     ],
   });
   if (purge) await run('/usr/bin/cancel', ['-x', String(cupsId)]);
   if (res.statusCode >= 0x0400 && res.statusCode !== 0x0407) {
-    throw new CupsError(`取消作业失败：${res.status}`, res.status);
+    // 0x0407 = 作业已经不存在（已取消/已打印完），对用户来说就是"已经没了"，
+    // 不应当成错误弹给他。
+    if (res.statusCode === 0x0406 || res.statusCode === 0x0404) {
+      throw new CupsError('作业已结束，无需取消', res.statusCode);
+    }
+    throw new CupsError(`取消作业失败${ippHint(res.statusCode)}`, res.statusCode);
   }
   return true;
 }
 
-/** 暂停/恢复/重打作业。 */
+/** 暂停/恢复/重打作业。这三个操作同样受 @OWNER/@SYSTEM 限制。 */
 export async function jobAction(cupsId, action) {
   const op = { hold: 'Hold-Job', release: 'Release-Job', restart: 'Restart-Job' }[action];
   if (!op) throw new CupsError(`未知作业操作：${action}`);
@@ -757,11 +813,20 @@ export async function jobAction(cupsId, action) {
     groups: [
       {
         tag: 0x01,
-        attrs: OPERATION_ATTRS([['job-uri', 'uri', `ipp://localhost:631/jobs/${cupsId}`]]),
+        attrs: OPERATION_ATTRS(
+          [['job-uri', 'uri', `ipp://localhost:631/jobs/${cupsId}`]],
+          { identify: true },
+        ),
       },
     ],
   });
-  if (res.statusCode >= 0x0400) throw new CupsError(`作业操作失败：${res.status}`, res.status);
+  if (res.statusCode >= 0x0400) {
+    const label = { hold: '暂停', release: '恢复', restart: '重新打印' }[action] || '操作';
+    if (res.statusCode === 0x0404 && action === 'restart') {
+      throw new CupsError('只能重新打印已经结束的作业；当前作业仍在队列中，无需重打', res.statusCode);
+    }
+    throw new CupsError(`${label}作业失败${ippHint(res.statusCode)}`, res.statusCode);
+  }
   return true;
 }
 
@@ -772,7 +837,8 @@ export async function printJob({ printer, filePath, title, ippAttrs = [], user }
     ['job-name', 'nameWithoutLanguage', title || path.basename(filePath)],
     ['document-format', 'mimeMediaType', 'application/pdf'],
   ]);
-  if (user) attrs.push(['requesting-user-name', 'nameWithoutLanguage', user]);
+  // 作业归属由此属性决定；传错会让作业挂到别人名下，之后连取消都做不了。
+  attrs.push(['requesting-user-name', 'nameWithoutLanguage', user || RUN_USER]);
   for (const a of ippAttrs) attrs.push(a);
 
   const res = await ipp({
