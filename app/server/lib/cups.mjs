@@ -52,6 +52,106 @@ function ippHint(code) {
   return h ? `（${h}）` : '';
 }
 
+/**
+ * printer-state-reasons 是 CUPS 给机器可读的原因码，直接抛给用户没人看得懂。
+ * 更重要的是：卡纸、缺纸、门开这类原因会让设备自己停收作业，而 ipp 后端
+ * 只会回 status 4，最终错误是"打印机配置不正确或打印机已不存在"，
+ * 完全误导人。这里把原因码翻成能直接指导用户动作的说明。
+ */
+const REASON_TEXT = {
+  'media-jam': '卡纸',
+  'media-empty': '缺纸',
+  'media-needed': '缺纸',
+  'media-low': '纸张即将用完',
+  'toner-empty': '碳粉耗尽',
+  'toner-low': '碳粉不足',
+  'ink-empty': '墨水耗尽',
+  'ink-low': '墨水不足',
+  'marker-supply-empty': '耗材耗尽',
+  'marker-supply-low': '耗材不足',
+  'cover-open': '盖板未关',
+  'door-open': '门未关',
+  'interlock-open': '安全联锁未闭合',
+  'jam': '卡纸',
+  'offline': '设备离线',
+  'shutdown': '设备已关机',
+  'paused': '已暂停',
+  'moving-to-paused': '正在暂停',
+  'stopping': '正在停止',
+  'stopped-partly': '部分停止',
+  'spool-area-full': '缓存区已满',
+  'timed-out': '设备无响应',
+  'cups-waiting-for-job-completed': '等待上一个作业完成',
+  'cups-insecure-filter-warning': '过滤器存在安全隐患',
+  'cups-missing-filter-warning': '缺少过滤器',
+  'cups-filter-crashed': '过滤器崩溃',
+  'cups-backend-error': '后端通信失败',
+};
+
+/** 这些原因码只是在复述 printer-state 本身，单独展示没有信息量。 */
+const STATE_ECHO = ['已暂停', '正在暂停', '正在停止', '部分停止', '等待上一个作业完成'];
+
+/** 把一组原因码翻译成中文短语（保留未识别的原始码）。 */
+export function describeReasons(reasons = []) {
+  const out = [];
+  for (const r of reasons) {
+    if (!r || r === 'none') continue;
+    // `-error` / `-warning` / `-report` 后缀只表示严重程度，不影响含义
+    const key = String(r).replace(/-(error|warning|report)$/, '');
+    const text = REASON_TEXT[r] || REASON_TEXT[key];
+    if (text && !out.includes(text)) out.push(text);
+    else if (!text && !out.includes(r)) out.push(r);
+  }
+  return out;
+}
+
+/**
+ * 判断这台打印机"现在能不能收作业"，并给出人能照做的建议。
+ * 返回 { blocked, title, detail }。
+ */
+export function printerBlocker(printer) {
+  if (!printer) return { blocked: true, title: '打印机不存在', detail: '请重新接入该打印机。' };
+  const reasons = describeReasons(printer.stateReasons || []);
+  const hardReasons = (printer.stateReasons || []).filter((r) => {
+    const k = String(r).replace(/-(error|warning|report)$/, '');
+    return ['media-jam', 'jam', 'media-empty', 'media-needed', 'toner-empty', 'ink-empty',
+      'marker-supply-empty', 'cover-open', 'door-open', 'interlock-open', 'offline',
+      'shutdown', 'stopped-partly'].includes(k);
+  });
+
+  if (!printer.accepting && printer.state === 'stopped') {
+    const sayable = reasons.filter((t) => !STATE_ECHO.includes(t));
+    return {
+      blocked: true,
+      title: sayable.length ? `打印机当前不可用：${sayable.join('、')}` : '打印机已暂停',
+      detail: hardReasons.length
+        ? '需要在打印机面板或机身上处理该故障（例如清除卡纸、装入纸张、关好盖板），处理后会自动恢复。'
+        : '可在「打印机」页对它点「恢复」。',
+    };
+  }
+  if (!printer.accepting) {
+    return {
+      blocked: true,
+      title: '打印机当前不接受新作业',
+      detail: reasons.length ? `原因：${reasons.join('、')}。` : '可在「打印机」页对它点「接受作业」。',
+    };
+  }
+  if (printer.state === 'stopped') {
+    // 'paused'/'stopping' 这些原因码只是在复述 state 本身，拼进标题会变成
+    // 「打印机已暂停：卡纸、已暂停」这种自我重复。
+    const sayable = reasons.filter((t) => !STATE_ECHO.includes(t));
+    return {
+      blocked: true,
+      title: sayable.length ? `打印机已暂停：${sayable.join('、')}` : '打印机已暂停',
+      detail: hardReasons.length
+        ? '请先在打印机上排除该故障（清除卡纸、装入纸张、关好盖板等），再点「恢复」。'
+        : '可在「打印机」页对它点「恢复」。',
+    };
+  }
+  return { blocked: false, title: '', detail: '', reasons };
+}
+
+
 /** 选择与 cupsd 通信的方式：优先本机 Unix Socket。 */
 export function connection() {
   try {
@@ -164,6 +264,10 @@ function normalizePrinter(group) {
     state: PRINTER_STATE[stateCode] || 'unknown',
     stateMessage: get('printer-state-message') || '',
     stateReasons: getAll('printer-state-reasons'),
+    // 中文原因，前端直接显示，避免只看到 media-jam 这种代码。
+    // 过滤掉"已暂停"这类复述 —— 界面左侧的状态徽章已经在说这件事了。
+    reasonText: describeReasons(getAll('printer-state-reasons'))
+      .filter((t) => !STATE_ECHO.includes(t)),
     accepting: get('printer-is-accepting-jobs') === true,
     shared: get('printer-is-shared') === true,
     info: get('printer-info') || '',
@@ -385,6 +489,7 @@ async function probeDevice(deviceUri) {
     }
   }
 
+
   // socket / lpd：用 DNS-SD 记录匹配地址，拿到 PDL 与型号。
   const m = deviceUri.match(/^(socket|lpd):\/\/([^/:]+)(?::(\d+))?/i);
   if (m) {
@@ -400,6 +505,78 @@ async function probeDevice(deviceUri) {
   }
   return info;
 }
+
+/**
+ * 直接向设备本身查状态，绕过 CUPS 队列。
+ *
+ * 为什么需要：`cupsenable` 只能清掉 CUPS 自己打的"停用"标记；如果打印机
+ * 硬件还在卡纸/缺纸，ipp 后端照样返回 status 4，CUPS 把队列重新停用并报
+ * "打印机配置不正确或打印机已不存在"——用户会去怀疑 IP、驱动、CUPS 配置，
+ * 而真正要做的只是到机器前抽一张纸。
+ *
+ * 支持 ipp/ipps/http(s) 设备。socket/lpd 没有状态查询能力，返回 null。
+ */
+export async function deviceStatus(deviceUri) {
+  if (!deviceUri || !/^(ipp|ipps|http|https):/i.test(deviceUri)) return null;
+  let u;
+  try { u = new URL(deviceUri); } catch { return null; }
+  const port = Number(u.port) || (u.protocol === 'ipps:' ? 443 : 631);
+
+  // 设备上的 printer-uri 与 CUPS 里的 device-uri 不一定一致（Brother 会同时
+  // 暴露 /duerqxesz5090、/ipp/duerqxesz5090、/ipp/port1 等多个入口），
+  // 逐个试，第一个答话的就用它。
+  const candidates = [deviceUri];
+  if (u.pathname && u.pathname !== '/') {
+    candidates.push(`${u.protocol}//${u.host}/`);
+    candidates.push(`${u.protocol}//${u.host}/ipp/port1`);
+  }
+
+  for (const uri of candidates) {
+    let res;
+    try {
+      res = await ippRequest({
+        host: u.hostname,
+        port,
+        path: new URL(uri).pathname || '/',
+        operationId: OPERATION['Get-Printer-Attributes'],
+        groups: [{
+          tag: 0x01,
+          attrs: [
+            ['attributes-charset', 'charset', 'utf-8'],
+            ['attributes-natural-language', 'naturalLanguage', 'en'],
+            ['printer-uri', 'uri', uri],
+            ['requested-attributes', 'keyword', [
+              'printer-state', 'printer-state-reasons', 'printer-state-message',
+              'printer-is-accepting-jobs', 'printer-make-and-model',
+            ], true],
+          ],
+        }],
+        timeout: 5000,
+      });
+    } catch {
+      continue;
+    }
+    if (!res || res.statusCode >= 0x0400) continue;
+
+    const stateCode = first(res, 'printer-state');
+    const reasons = all(res, 'printer-state-reasons').map(String);
+    const accepting = first(res, 'printer-is-accepting-jobs');
+    const sayable = describeReasons(reasons).filter((t) => !STATE_ECHO.includes(t));
+    return {
+      uri,
+      state: PRINTER_STATE[stateCode] || 'unknown',
+      reasons,
+      reasonText: sayable,
+      message: String(first(res, 'printer-state-message') || ''),
+      accepting: accepting === true,
+      makeModel: String(first(res, 'printer-make-and-model') || ''),
+      // 硬件自报不可接单，或者报了明确的故障原因 → 现在打不了
+      blocked: accepting === false || sayable.length > 0,
+    };
+  }
+  return null;
+}
+
 
 /** 删除打印机。 */
 export async function deletePrinter(name) {

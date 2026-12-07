@@ -24,7 +24,7 @@ const SOCKET_PATH = process.env.SOCKET_PATH || path.join(process.env.TRIM_APPDES
 const DIRECT_PORT = Number(process.env.FNPRINT_DIRECT_PORT || 0);
 const MAX_UPLOAD = Number(process.env.FNPRINT_MAX_UPLOAD || 4 * 1024 * 1024 * 1024);
 
-const VERSION = '0.2.2';
+const VERSION = '0.2.3';
 
 /** 终态：这些状态下的作业不可能再被取消/暂停/恢复。 */
 const TERMINAL_STATUS = ['completed', 'canceled', 'failed'];
@@ -389,6 +389,20 @@ async function handleApi(req, res, url, auth) {
       cups.health(),
     ]);
     const list = Array.isArray(printers) ? printers : [];
+    // 顺带问一下设备本身的状态。CUPS 队列的 state 只反映"本地有没有被停用"，
+    // 卡纸/缺纸时它仍可能显示 idle，看着一切正常但一打就失败。
+    // 只对当前默认打印机查，避免 N 台设备串行探测把接口拖慢。
+    const probeTarget = list.find((x) => x.name === (cfg.defaultPrinter || list[0]?.name));
+    if (probeTarget) {
+      const dev = await cups.deviceStatus(probeTarget.deviceUri).catch(() => null);
+      if (dev) {
+        probeTarget.device = dev;
+        if (dev.blocked) {
+          probeTarget.reasonText = dev.reasonText.length ? dev.reasonText : probeTarget.reasonText;
+          if (dev.message) probeTarget.deviceMessage = dev.message;
+        }
+      }
+    }
     let defaultPrinter = cfg.defaultPrinter;
     if (!defaultPrinter || !list.some((x) => x.name === defaultPrinter)) {
       defaultPrinter = list[0]?.name || '';
@@ -819,8 +833,27 @@ async function handleApi(req, res, url, auth) {
     if (!printerName) return fail(res, 400, '请选择打印机');
     const printer = await cups.getPrinter(printerName);
     if (!printer) return fail(res, 404, `打印机 ${printerName} 不存在`);
-    if (!printer.accepting) return fail(res, 409, '打印机当前不接受新作业');
-    if (printer.state === 'stopped') return fail(res, 409, '打印机已暂停，请先恢复');
+    // 卡纸/缺纸/盖板开这类故障会让设备自己停收作业。直接说"配置不正确"
+    // 会把人引向错误方向，这里按 printer-state-reasons 给出真实原因。
+    const blocker = cups.printerBlocker(printer);
+    if (blocker.blocked) {
+      return fail(res, 409, blocker.title, { detail: blocker.detail, reasons: printer.stateReasons || [] });
+    }
+
+    // CUPS 队列说"好的"不代表设备能打：cupsenable 只清本地标记，硬件还在
+    // 卡纸的话 ipp 后端照样返回 status 4，然后 CUPS 报"配置不正确"。所以
+    // 再直接问一次设备本身。查不到就放行（socket/lpd 没有状态接口）。
+    const device = await cups.deviceStatus(printer.deviceUri).catch(() => null);
+    if (device?.blocked) {
+      const why = device.reasonText.length ? device.reasonText.join('、') : '设备自报不可接单';
+      return fail(res, 409, `打印机当前无法接收作业：${why}`, {
+        detail: device.message
+          ? `设备返回：${device.message}。请先排除该故障，再重试。`
+          : '请先在打印机上排除该故障，再重试。',
+        reasons: device.reasons.length ? device.reasons : [],
+        device: { uri: device.uri, state: device.state, accepting: device.accepting },
+      });
+    }
 
     const metas = fileIds.map((id) => store.getStoredFile(id)).filter(Boolean);
     if (!metas.length) return fail(res, 404, '文件已过期，请重新上传');

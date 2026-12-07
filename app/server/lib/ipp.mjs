@@ -171,10 +171,13 @@ function encodeMulti(name, type, values) {
  * 编码一个 IPP 请求体。
  * groups: [{ tag: 0x01, attrs: [[name, type, value|values, isArray?], ...] }]
  */
-export function encodeRequest({ operationId, requestId = 1, groups }) {
+export function encodeRequest({ operationId, requestId = 1, groups, version = [1, 1] }) {
   const head = Buffer.alloc(8);
-  head.writeUInt8(2, 0);
-  head.writeUInt8(0, 1);
+  // IPP 版本按 RFC 8011 由客户端指定。CUPS 自己兼容 1.1 与 2.0，但大量
+  // 打印机嵌入式 IPP 服务只实现了 1.1：收到 2.0 直接回 bad-request(0x0400)，
+  // 连 status-message 都不给。所以默认用 1.1，需要 2.0 时显式传。
+  head.writeUInt8(version[0], 0);
+  head.writeUInt8(version[1], 1);
   head.writeUInt16BE(operationId, 2);
   head.writeInt32BE(requestId, 4);
   const chunks = [head];
@@ -375,9 +378,9 @@ export function all(ipp, name) {
  * 发送一个 IPP 请求。
  * options: { socketPath, host, port, path, operationId, groups, filePath }
  */
-export function ippRequest({ socketPath, host = '127.0.0.1', port = 631, path = '/', operationId, groups, filePath, timeout = 180000 }) {
+export function ippRequest({ socketPath, host = '127.0.0.1', port = 631, path = '/', operationId, groups, filePath, timeout = 180000, version = [1, 1] }) {
   return new Promise((resolve, reject) => {
-    const body = encodeRequest({ operationId, groups });
+    const body = encodeRequest({ operationId, groups, version });
     let size = 0;
     if (filePath) size = fs.statSync(filePath).size;
     const total = body.length + size;

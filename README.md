@@ -456,6 +456,92 @@ FNPCHK-62                    fnprint   3072  Mon Dec 7 17:28:10 2026   ← 修�
 用户连点两次不会看到红字。
 
 
+### 「打印机配置不正确或打印机已不存在」（0.2.3 修复）
+
+CUPS 在作业失败时会写这么一句：
+
+```
+E [07/Dec/2026:17:42:23 +0800] [Job 76] 打印机配置不正确或打印机已不存在。
+W [07/Dec/2026:17:42:23 +0800] [Job 76] Backend returned status 4 (stop printer)
+```
+
+这句话是 ipp 后端返回 status 4 时的通用文案，它会把**任何**设备侧拒绝都伪装成"配置有问题"。
+实测这台 Brother HL-2250DN 的真实状态是：
+
+```
+printer-state          = stopped
+printer-state-reasons  = media-jam
+printer-state-message  = JAM REAR
+printer-is-accepting-jobs = false
+```
+
+也就是**后部卡纸**。`192.168.2.7:631/duerqxesz5090` 这个地址本身完全正常，
+它就在设备自报的 `printer-uri-supported` 列表里——去查 IP、驱动、CUPS 配置都是白费功夫。
+
+两层修法：
+
+**1. 把原因码翻译成人话。** `cups.mjs` 加了 `REASON_TEXT` 表与 `describeReasons()`，
+`normalizePrinter()` 返回 `reasonText`；新增 `printerBlocker()` 按
+`!accepting && stopped` / `!accepting` / `stopped` 给出可操作建议，替代原来两句干巴巴的
+「打印机当前不接受新作业」「打印机已暂停，请先恢复」。
+
+**2. 打印前直接问设备本身。** 关键认知：**CUPS 队列状态不代表设备状态**。
+`cupsenable` 只清掉 CUPS 自己打的停用标记，硬件还在卡纸的话，ipp 后端照样返回 status 4，
+CUPS 再把队列停用并报"配置不正确"。所以 `deviceStatus()` 绕过 CUPS 直接请求设备的
+`Get-Printer-Attributes`：
+
+```js
+export async function deviceStatus(deviceUri) { … }
+// 返回 { uri, state, reasons, reasonText, message, accepting, makeModel, blocked }
+```
+
+设备入口与 CUPS 的 device-uri 不一定一致（Brother 同时暴露 `/duerqxesz5090`、
+`/ipp/duerqxesz5090`、`/ipp/port1`），所以按 `deviceUri` → 根路径 → `/ipp/port1`
+逐个试，第一个答话的就用它。登机口检查接在 `/api/print` 里，`printerBlocker` 之后：
+
+```js
+const device = await cups.deviceStatus(printer.deviceUri).catch(() => null);
+if (device?.blocked) {
+  const why = device.reasonText.length ? device.reasonText.join('、') : '设备自报不可接单';
+  return fail(res, 409, `打印机当前无法接收作业：${why}`, {
+    detail: device.message ? `设备返回：${device.message}。请先排除该故障，再重试。` : '请先在打印机上排除该故障，再重试。',
+    reasons: device.reasons,
+    device: { uri: device.uri, state: device.state, accepting: device.accepting },
+  });
+}
+```
+
+查不到设备状态就放行——socket/lpd 设备没有状态接口，不能因此拦住打印。
+
+**3. 顺带修了一个 IPP 协议版本 bug。** `ipp.mjs` 的 `encodeRequest()` 原来把版本写死成 2.0：
+
+```js
+head.writeUInt8(2, 0);   // ← 写死
+head.writeUInt8(0, 1);
+```
+
+CUPS 自己同时兼容 1.1 与 2.0，所以应用原有的打印链路一直没暴露问题；
+但这台打印机的嵌入式 IPP 服务只实现了 **1.1**，收到 2.0 直接回 `bad-request(0x0400)`，
+连 `status-message` 都不给，排查时极具迷惑性（同一份请求用 `ipptool` 却能通，
+因为 ipptool 默认发 1.1）。现在版本可配、默认 1.1：
+
+```js
+export function encodeRequest({ operationId, requestId = 1, groups, version = [1, 1] }) {
+  head.writeUInt8(version[0], 0);
+  head.writeUInt8(version[1], 1);
+```
+
+定位这个差异的办法是对着抓包逐字节比：用 python 监听本地端口收下 ipptool 的请求体，
+再让 node 生成同参数的请求体，`hexdump` 对齐——差异出现在第 8 字节之后（组标记 `0x01`
+之后紧接的属性），靠肉眼看是看不出来的。
+
+**4. 界面上直接亮出来。** 打印机卡片的指示灯改为跟随**设备**状态（`p.device.blocked`），
+不再只看 CUPS 队列；故障徽章显示「设备故障」，原因行显示「当前故障：卡纸（JAM REAR）」。
+
+> 顺带说明：`/api/state` 只对**当前默认打印机**做一次设备探测，避免装了很多台时
+> 串行探测把接口拖慢（每台最多 5 秒超时）。
+
+
 ## 已知限制
 
 - **不自己改文件权限**。想打印 NAS 上的文件，必须先在应用设置里授权目录；应用不会也不能绕过这一步。

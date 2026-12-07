@@ -1284,16 +1284,35 @@ function renderPrinterList() {
     if (Array.isArray(caps.sides) && caps.sides.includes('two-sided-long-edge')) facts.push('双面');
     if (Array.isArray(caps.colorMode) && caps.colorMode.includes('color')) facts.push('彩色');
     if (Array.isArray(caps.media) && caps.media.length) facts.push(`${caps.media.length} 种纸型`);
+    // reasonText 由后端把 printer-state-reasons 翻译好，未识别时退回原始码
+    const reason = Array.isArray(p.reasonText) && p.reasonText.length
+      ? p.reasonText.join('、')
+      : (Array.isArray(p.stateReasons) ? p.stateReasons.filter((r) => r && r !== 'none').join('、') : '');
+    // 指示灯跟设备真实状态走：CUPS 队列可能显示 idle，而硬件还在卡纸，
+    // 这时候绿灯会让人以为可以打。设备明确停机就亮红灯。
+    const devBlocked = !!(p.device && p.device.blocked);
+    const tone = devBlocked || p.state === 'stopped' ? 'stopped'
+      : (p.state !== 'idle' ? p.state : 'idle');
     const node = el('div', { class: 'printer' }, [
-      el('div', { class: `dot ${p.state}` }),
+      el('div', { class: `dot ${tone}` }),
       el('div', { class: 'info' }, [
         el('div', { class: 'title' }, [
           el('span', { text: p.name }),
           isDefault ? el('span', { class: 'badge default', text: '默认' }) : null,
           p.state !== 'idle' ? el('span', { class: `badge ${p.state === 'stopped' ? 'err' : 'warn'}`, text: stateLabel(p.state) }) : null,
+          devBlocked && p.state === 'idle' ? el('span', { class: 'badge err', text: '设备故障' }) : null,
           !p.accepting ? el('span', { class: 'badge err', text: '拒绝作业' }) : null,
         ]),
         el('div', { class: 'sub', text: [p.model, p.deviceUri, facts.join(' · ')].filter(Boolean).join(' · ') || p.info || '—' }),
+        // 卡纸/缺纸这类原因原先只在 CUPS 里，用户从界面上完全看不到，
+        // 打印失败时只能拿到"配置不正确"这种误导信息。
+        reason ? el('div', {
+          class: 'sub reason-warn',
+          text: p.deviceMessage ? `当前故障：${reason}（${p.deviceMessage}）` : `当前故障：${reason}`,
+        }) : null,
+        p.device && p.device.state === 'stopped' && !reason
+          ? el('div', { class: 'sub reason-warn', text: '设备侧报告已停机，请检查打印机面板' })
+          : null,
       ]),
       el('div', { class: 'actions' }, [
         isDefault ? null : el('button', { class: 'btn sm', text: '设为默认', onclick: () => setDefault(p.name) }),

@@ -859,3 +859,11 @@ input[type="checkbox"], input[type="radio"] {
 /* SVG 图标按钮：保证 svg 垂直居中、不继承文字行高 */
 .btn.icon > svg { display: block; }
 .preview-toolbar .btn.icon { padding: 0; }
+
+/* 打印机故障原因（卡纸、缺纸、盖板未关等）——红色但不要太抢眼，
+   它的作用是把用户从"配置不正确"的错误方向拉回来。 */
+.printer .sub.reason-warn {
+  color: var(--err, #dc2626);
+  font-weight: 600;
+  margin-top: 2px;
+}
