@@ -1,11 +1,7 @@
 {
   "defaults": {
-    "run-as": "root"
+    "run-as": "package"
   },
   "username": "fnprint",
-  "groupname": "fnprint",
-  "join-groups": [
-    "lpadmin",
-    "www-data"
-  ]
+  "groupname": "fnprint"
 }

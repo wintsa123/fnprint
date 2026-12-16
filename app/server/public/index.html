@@ -16,6 +16,7 @@
       <button class="tab" data-view="printers">打印机</button>
       <button class="tab" data-view="jobs">队列</button>
       <button class="tab" data-view="settings">设置</button>
+      <button class="tab" data-view="about">关于</button>
     </nav>
     <span class="spacer"></span>
     <span class="pill" id="cupsPill"><i class="dot"></i><span>检测中</span></span>
@@ -206,7 +207,7 @@
       </div>
 
       <div class="card">
-        <h3>驱动清单 <span class="hint">联网安装打印机驱动时使用的清单来源</span></h3>
+        <h3>驱动清单 <span class="hint">推荐厂商驱动时使用的清单来源</span></h3>
         <div class="body">
           <div class="field">
             <label for="manifestUrl">清单地址</label>
@@ -275,6 +276,15 @@
         </div>
       </div>
     </section>
+    <section class="view" id="view-about">
+      <div class="card">
+        <h3>关于打印中心</h3>
+        <div class="body">
+          <div>作者：wintsa</div>
+          <div style="margin-top:8px">项目仓库：<a href="https://github.com/wintsa123/fnprint" target="_blank" rel="noopener noreferrer">github.com/wintsa123/fnprint</a></div>
+        </div>
+      </div>
+    </section>
   </main>
 </div>
 
@@ -287,8 +297,12 @@
       <button class="btn ghost sm" id="scanRefresh" type="button">重新扫描</button>
     </h3>
     <div class="body">
+      <div class="scan-modes" role="tablist" aria-label="打印机接入方式">
+        <button class="scan-mode active" type="button" role="tab" aria-selected="true" data-scan-mode="network">局域网</button>
+        <button class="scan-mode" type="button" role="tab" aria-selected="false" data-scan-mode="usb">USB 直连</button>
+      </div>
       <div class="scan-hint-row">
-        <span class="help" id="scanHint">正在扫描局域网…</span>
+        <span class="help" id="scanHint">正在扫描局域网与 USB 打印机…</span>
       </div>
       <div id="candidates"><div class="empty">正在扫描…</div></div>
 
@@ -307,7 +321,7 @@
         <div class="grid2" style="margin-top:12px">
           <div class="field">
             <label for="newUri">设备地址</label>
-            <input type="text" id="newUri" placeholder="ipp://192.168.1.10:631/ipp/print 或 socket://192.168.1.10:9100">
+            <input type="text" id="newUri" placeholder="ipp://…、socket://… 或 usb://Brother/HL-2250DN%20series?serial=…">
           </div>
           <div class="field">
             <label for="newName">打印机名称</label>
@@ -321,7 +335,7 @@
         <div class="field">
           <label for="newModel">驱动</label>
           <select id="newModel"></select>
-          <div class="help" id="newModelHelp">设备不支持 IPP Everywhere 时，选 Generic PCL Laser 能拿到完整纸型选项。</div>
+          <div class="help" id="newModelHelp">USB 打印机优先在自动匹配里选具体型号；不确定时保持「自动选择」即可。</div>
         </div>
         <label class="switch"><input type="checkbox" id="newDefault" checked> 设为默认打印机</label>
         <div style="display:flex;justify-content:flex-end;margin-top:12px">
@@ -390,8 +404,7 @@
     </h3>
     <div class="nas-bar">
       <button class="btn sm ghost" id="nasUp" type="button">↑ 上一级</button>
-      <input type="text" class="nas-input" id="nasInput" placeholder="输入路径，如 /vol1/1000/downloads 后回车">
-      <button class="btn sm" id="nasGrant" type="button" style="display:none">授权访问此目录</button>
+      <input type="text" class="nas-input" id="nasInput" placeholder="输入打印中心共享目录中的路径">
     </div>
     <div class="nas-crumb" id="nasCrumb"></div>
     <div class="body nas-body" id="nasList"></div>

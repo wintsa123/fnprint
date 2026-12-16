@@ -1,11 +1,11 @@
 {
   "version": 1,
   "updated": "2026-12-07",
-  "note": "驱动清单。可在设置页填写自定义清单地址覆盖本文件；清单里的 pkg 必须来自 apt 源，安装时通过 sudo helper 用 apt-get 正式装包。",
+  "note": "驱动清单。可在设置页填写自定义清单地址覆盖本文件；清单里的 pkg 用于匹配构建镜像时安装的驱动。",
   "sources": [
     {
       "id": "debian",
-      "name": "Debian 官方源（本机 apt 配置）",
+      "name": "Debian 官方源（镜像构建）",
       "kind": "apt"
     }
   ],

@@ -500,6 +500,32 @@ pre.log {
 /* ---------- 添加打印机 ---------- */
 
 .modal-wide { width: min(860px, 100%); }
+.scan-modes {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-soft);
+}
+.scan-mode {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 6px 16px;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.scan-mode:hover { color: var(--text); }
+.scan-mode.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
 .scan-hint-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .scan-hint-row .help { flex: 1; }
 
@@ -783,6 +809,62 @@ select option:disabled { color: var(--text-faint); }
 
 /* IE/旧版 Edge 隐藏原生箭头 */
 select::-ms-expand { display: none; }
+
+/* 自绘下拉按钮与弹出列表，避免展开态继续使用系统原生菜单。 */
+.dropmenu-source {
+  position: absolute !important;
+  width: 1px !important; height: 1px !important;
+  padding: 0 !important; margin: -1px !important;
+  overflow: hidden !important; clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important; border: 0 !important;
+}
+.dropmenu { position: relative; width: 100%; min-width: 0; }
+.dropmenu-trigger {
+  width: 100%; min-height: 38px; padding: 8px 38px 8px 12px;
+  border: 1px solid var(--line); border-radius: 9px;
+  background: linear-gradient(180deg, var(--panel-2), var(--bg-soft));
+  color: var(--text); text-align: left; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  box-shadow: inset 0 1px rgba(255,255,255,.035), 0 1px 2px rgba(0,0,0,.12);
+  transition: border-color .16s, box-shadow .16s, background .16s;
+}
+.dropmenu-trigger::after {
+  content: ''; position: absolute; right: 14px; top: 50%;
+  width: 7px; height: 7px; border-right: 1.7px solid var(--text-dim);
+  border-bottom: 1.7px solid var(--text-dim); transform: translateY(-70%) rotate(45deg);
+  transition: transform .16s, border-color .16s;
+}
+.dropmenu-trigger:hover { border-color: var(--text-faint); background: var(--panel-2); }
+.dropmenu-trigger:focus-visible, .dropmenu.open .dropmenu-trigger {
+  border-color: var(--accent); outline: none;
+  box-shadow: 0 0 0 3px var(--accent-soft), 0 5px 16px rgba(0,0,0,.14);
+}
+.dropmenu.open .dropmenu-trigger::after {
+  border-color: var(--accent); transform: translateY(-25%) rotate(225deg);
+}
+.dropmenu-trigger:disabled { opacity: .48; cursor: not-allowed; box-shadow: none; }
+.dropmenu-list {
+  position: absolute; z-index: 120; top: calc(100% + 6px); left: 0; right: 0;
+  max-height: min(260px, 45vh); overflow: auto; padding: 5px;
+  border: 1px solid var(--line); border-radius: 11px;
+  background: var(--panel); box-shadow: 0 14px 32px rgba(0,0,0,.34);
+  transform-origin: top center; animation: dropmenu-in .13s ease-out;
+}
+.dropmenu-list[hidden] { display: none; }
+.dropmenu-option {
+  display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--text); text-align: left; cursor: pointer;
+  line-height: 1.4; overflow-wrap: anywhere; transition: background .12s, color .12s;
+}
+.dropmenu-option:hover, .dropmenu-option:focus-visible {
+  background: var(--accent-soft); color: var(--accent); outline: none;
+}
+.dropmenu-option.selected { color: var(--accent); font-weight: 600; }
+.dropmenu-option:disabled { color: var(--text-faint); cursor: not-allowed; }
+@keyframes dropmenu-in {
+  from { opacity: 0; transform: translateY(-4px) scale(.99); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
 
 /* 多行文本框与数字框也统一一下 */
 input[type="number"] { font-variant-numeric: tabular-nums; }

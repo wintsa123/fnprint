@@ -43,6 +43,12 @@ const state = {
   externalJobs: [],
   drivers: [],
   candidates: [],
+  usbPrinters: [],
+  scanMode: 'network',
+  scanLoaded: false,
+  scanAt: 0,
+  usbAvailable: true,
+  usbReason: '',
   selectedCandidate: null,
   caps: null,
   direct: null,
@@ -159,6 +165,117 @@ function fillSelect(sel, options, value) {
     const has = options.some((o) => String(o.value) === String(value));
     if (has) sel.value = value;
   }
+  syncDropmenu(sel);
+}
+
+function syncDropmenu(sel) {
+  const menu = sel?._dropmenu;
+  if (!menu) return;
+  const selected = sel.selectedOptions[0];
+  menu.trigger.textContent = selected?.textContent || '请选择';
+  menu.trigger.disabled = sel.disabled;
+  menu.trigger.classList.toggle('has-value', !!selected);
+  menu.list.replaceChildren(...Array.from(sel.options, (option) => {
+    const item = el('button', {
+      type: 'button', class: `dropmenu-option${option.value === sel.value ? ' selected' : ''}`,
+      role: 'option', 'aria-selected': option.value === sel.value ? 'true' : 'false',
+      disabled: option.disabled,
+      text: option.textContent,
+      onclick: () => {
+        sel.value = option.value;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        closeDropmenus();
+        menu.trigger.focus();
+      },
+    });
+    return item;
+  }));
+}
+
+function closeDropmenus(returnFocus = false) {
+  document.querySelectorAll('.dropmenu.open').forEach((menu) => {
+    menu.classList.remove('open');
+    const trigger = menu.querySelector('.dropmenu-trigger');
+    const list = menu._select._dropmenu.list;
+    trigger.setAttribute('aria-expanded', 'false');
+    list.hidden = true;
+    menu.appendChild(list);
+    if (returnFocus) trigger.focus();
+  });
+}
+
+function initDropmenus() {
+  for (const sel of $$('select:not(.dropmenu-source)')) {
+    const label = $$('label[for]').find((item) => item.htmlFor === sel.id);
+    const labelledby = label ? (label.id || (label.id = `${sel.id}Label`)) : null;
+    const trigger = el('button', {
+      type: 'button', class: 'dropmenu-trigger', role: 'combobox', 'aria-haspopup': 'listbox',
+      'aria-controls': `${sel.id}Dropmenu`,
+      'aria-expanded': 'false', 'aria-labelledby': labelledby, 'aria-label': label ? null : sel.id,
+      onclick: () => {
+        const menu = sel._dropmenu.root;
+        const opening = !menu.classList.contains('open');
+        closeDropmenus();
+        menu.classList.toggle('open', opening);
+        trigger.setAttribute('aria-expanded', String(opening));
+        list.hidden = !opening;
+        if (opening) {
+          const rect = trigger.getBoundingClientRect();
+          const roomBelow = window.innerHeight - rect.bottom - 16;
+          const roomAbove = rect.top - 16;
+          const openAbove = roomBelow < 180 && roomAbove > roomBelow;
+          list.style.position = 'fixed';
+          list.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - rect.width - 8))}px`;
+          list.style.width = `${rect.width}px`;
+          list.style.maxHeight = `${Math.max(96, Math.min(260, openAbove ? roomAbove : roomBelow))}px`;
+          list.style.top = openAbove ? 'auto' : `${rect.bottom + 6}px`;
+          list.style.bottom = openAbove ? `${window.innerHeight - rect.top + 6}px` : 'auto';
+          document.body.appendChild(list);
+          const option = list.querySelector('.selected:not(:disabled)') || list.querySelector('.dropmenu-option:not(:disabled)');
+          option?.focus();
+        }
+      },
+      onkeydown: (event) => {
+        if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key)) {
+          event.preventDefault();
+          if (!sel._dropmenu.root.classList.contains('open')) trigger.click();
+        }
+      },
+    });
+    const list = el('div', { id: `${sel.id}Dropmenu`, class: 'dropmenu-list', role: 'listbox', hidden: true,
+      onkeydown: (event) => {
+        const items = Array.from(list.querySelectorAll('.dropmenu-option:not(:disabled)'));
+        const current = items.indexOf(document.activeElement);
+        let next = current;
+        if (event.key === 'ArrowDown') next = Math.min(items.length - 1, current + 1);
+        else if (event.key === 'ArrowUp') next = Math.max(0, current - 1);
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = items.length - 1;
+        else if (event.key === 'Escape') { event.preventDefault(); closeDropmenus(true); return; }
+        else if (event.key === 'Tab') { closeDropmenus(true); return; }
+        else return;
+        event.preventDefault();
+        items[next]?.focus();
+      },
+    });
+    const root = el('div', { class: 'dropmenu' }, [trigger, list]);
+    root._select = sel;
+    sel.classList.add('dropmenu-source');
+    sel.tabIndex = -1;
+    sel.setAttribute('aria-hidden', 'true');
+    sel.insertAdjacentElement('afterend', root);
+    sel._dropmenu = { root, trigger, list };
+    sel.addEventListener('change', () => syncDropmenu(sel));
+    label?.addEventListener('click', (event) => { event.preventDefault(); trigger.focus(); trigger.click(); });
+    syncDropmenu(sel);
+  }
+  if (!initDropmenus.bound) {
+    document.addEventListener('click', (event) => {
+      if (!event.target.closest('.dropmenu, .dropmenu-list')) closeDropmenus();
+    });
+    window.addEventListener('resize', () => closeDropmenus());
+    initDropmenus.bound = true;
+  }
 }
 
 /* ---------------- API ---------------- */
@@ -263,10 +380,12 @@ function renderPrinterSelect() {
   if (!list.length) {
     fillSelect(sel, [{ value: '', label: '尚未接入打印机，请到“打印机”页扫描' }]);
     sel.disabled = true;
+    syncDropmenu(sel);
     $('#printBtn').disabled = true;
     return;
   }
   sel.disabled = false;
+  syncDropmenu(sel);
   fillSelect(sel, list.map((p) => ({
     value: p.name,
     label: `${p.name}${p.location ? ` · ${p.location}` : ''}${p.state !== 'idle' ? `（${stateLabel(p.state)}）` : ''}`,
@@ -1072,8 +1191,6 @@ function renderNas() {
   if (input && document.activeElement !== input) input.value = s.path || '';
   renderNasCrumb(s.path);
   $('#nasUp').disabled = !s.parent;
-  // 授权由系统走「应用设置 → 授权目录」，应用内不再提供改权限入口
-  $('#nasGrant').style.display = 'none';
   $('#nasHint').textContent = s.needGrant
     ? (s.error || '该目录不在已授权范围内')
     : '选择一个或多个文件，或点文件夹进入';
@@ -1083,8 +1200,7 @@ function renderNas() {
 
   if (s.needGrant) {
     list.appendChild(el('div', { class: 'nas-grant-note' }, [
-      el('div', { text: s.outOfScope ? '该路径不在已授权目录中。' : '这个目录对打印服务不可见。' }),
-      el('div', { style: 'margin-top:6px;color:var(--text-dim)', text: '到「飞牛应用中心 → 打印中心 → 设置 → 授权目录」把这个文件夹加进去，系统会自动授予读取权限；添加后回到这里点「重新加载」。' }),
+      el('div', { text: '请选择打印中心的共享目录，或从本地上传文件。' }),
       el('button', {
         class: 'btn sm', style: 'margin-top:8px',
         text: '重新加载',
@@ -1095,12 +1211,9 @@ function renderNas() {
 
   if (!s.entries.length) {
     if (!s.needGrant) {
-      // 根层且没有任何可点项 → 说明系统里还没授权任何目录，给出明确操作路径
       if (!s.path && s.hint) {
         list.appendChild(el('div', { class: 'nas-grant-note' }, [
-          el('div', { text: '还没有授权任何文件夹。' }),
-          el('div', { style: 'margin-top:6px;color:var(--text-dim)', text: '打开「飞牛应用中心 → 打印中心 → 设置 → 授权目录」，把要打印的文件所在文件夹加进来，系统会自动把读取权限授予本应用。' }),
-          el('div', { style: 'margin-top:6px;color:var(--text-dim)', text: '添加完成后回到这里点「重新加载」即可看到文件。' }),
+          el('div', { text: s.hint }),
           el('button', { class: 'btn sm', style: 'margin-top:8px', text: '重新加载', onclick: () => nasOpen('') }),
         ]));
       } else {
@@ -1177,24 +1290,6 @@ function updateNasFoot() {
   const n = s?.selected?.size || 0;
   $('#nasSelCount').textContent = `已选 ${n}`;
   $('#nasImport').disabled = n === 0;
-}
-
-async function nasGrantCurrent() {
-  const s = state.nas;
-  if (!s?.path) return;
-  const btn = $('#nasGrant');
-  btn.disabled = true; btn.textContent = '授权中…';
-  try {
-    const r = await api('browse/grant', { method: 'POST', body: { path: s.path } });
-    if (r.ok) {
-      toast('已授权读取该目录', 'ok');
-      await nasOpen(s.path);
-    } else {
-      toast(r.error || '授权失败', 'err');
-      if (r.logs?.length) console.warn(r.logs.join('\n'));
-    }
-  } catch (err) { toast(err.message, 'err'); }
-  finally { btn.disabled = false; btn.textContent = '授权访问此目录'; }
 }
 
 async function nasImportSelected() {
@@ -1290,7 +1385,7 @@ function renderPrinterList() {
     box.appendChild(el('div', { class: 'empty' }, [
       el('div', { text: '还没有接入打印机' }),
       el('div', { style: 'margin-top:12px' }, [
-        el('button', { class: 'btn primary', text: '扫描局域网打印机', onclick: openScan }),
+        el('button', { class: 'btn primary', text: '添加打印机', onclick: () => openScan(false, 'network') }),
       ]),
     ]));
     return;
@@ -1424,28 +1519,86 @@ td{padding:3mm 6mm 3mm 0;vertical-align:top}
 
 /* ---------------- 扫描接入 ---------------- */
 
-async function openScan(force = false) {
+/** 扫描弹窗的两种来源：局域网和 USB 直连。 */
+function scanModeName(mode = state.scanMode) {
+  return mode === 'usb' ? 'USB 打印机' : '局域网打印机';
+}
+
+function isUsbCandidate(c) {
+  return c?.source === 'usb' || c?.service === 'usb' || c?.services?.includes('usb');
+}
+
+function updateScanModeUI() {
+  document.querySelectorAll('[data-scan-mode]').forEach((btn) => {
+    const active = btn.dataset.scanMode === state.scanMode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+}
+
+function renderScanHint() {
+  const hint = $('#scanHint');
+  if (!hint) return;
+  if (!state.scanLoaded) {
+    hint.textContent = '正在扫描局域网与 USB 打印机…';
+    return;
+  }
+  const count = state.scanMode === 'usb' ? state.usbPrinters.length : state.candidates.length;
+  let extra = '';
+  if (state.scanMode === 'usb' && state.usbAvailable === false) {
+    extra = ` · USB 访问未启用${state.usbReason ? `：${state.usbReason}` : ''}`;
+  } else if (state.scanMode !== 'usb' && state.usbPrinters.length) {
+    extra = ` · 另有 USB 直连打印机 ${state.usbPrinters.length} 台`;
+  }
+  const when = state.scanAt ? ` · 上次扫描 ${new Date(state.scanAt).toLocaleTimeString('zh-CN')}` : '';
+  hint.textContent = `发现 ${count} 台${scanModeName()}${extra}${when}`;
+}
+
+function switchScanMode(mode) {
+  if (mode !== 'network' && mode !== 'usb') return;
+  if (state.scanMode === mode) return;
+  state.scanMode = mode;
+  updateScanModeUI();
+  $('#driverPanel')?.classList.remove('show');
+  // 首次扫描还没结束时只切显示模式，结果回来后按新模式渲染。
+  if (!state.scanLoaded) {
+    $('#scanHint').textContent = '正在扫描局域网与 USB 打印机…';
+    return;
+  }
+  renderCandidates();
+  renderScanHint();
+}
+
+async function openScan(force = false, mode = null) {
+  if (mode === 'network' || mode === 'usb') state.scanMode = mode;
   $('#scanOverlay').classList.add('show');
-  if (!force && state.candidates.length) {
+  updateScanModeUI();
+  if (!force && state.scanLoaded) {
     renderCandidates();
+    renderScanHint();
   } else {
-    $('#candidates').innerHTML = '<div class="empty">正在扫描局域网…</div>';
-    $('#scanHint').textContent = '正在扫描局域网…';
+    $('#candidates').innerHTML = '<div class="empty">正在扫描局域网与 USB 打印机…</div>';
+    $('#scanHint').textContent = '正在扫描局域网与 USB 打印机…';
+    $('#driverPanel')?.classList.remove('show');
   }
   try {
     const data = await api(`discover${force ? '?force=1' : ''}`);
-    state.candidates = data.candidates || [];
+    const all = data.candidates || [];
+    state.candidates = all.filter((c) => !isUsbCandidate(c));
+    state.usbPrinters = all.filter(isUsbCandidate);
     state.drivers = data.drivers || [];
+    state.scanAt = data.scannedAt || 0;
+    state.usbAvailable = data.usbAvailable !== false;
+    state.usbReason = data.usbReason || '';
+    state.scanLoaded = true;
     renderCandidates();
-    if (data.scannedAt) {
-      $('#scanHint').textContent = `发现 ${state.candidates.length} 台设备 · 上次扫描 ${new Date(data.scannedAt).toLocaleTimeString('zh-CN')}`;
-    } else {
-      $('#scanHint').textContent = `发现 ${state.candidates.length} 台设备`;
-    }
+    renderScanHint();
     await fillDriverSelects();
   } catch (err) {
+    state.scanLoaded = false;
     $('#candidates').innerHTML = '';
     $('#candidates').appendChild(el('div', { class: 'empty', text: err.message }));
+    $('#scanHint').textContent = '扫描失败';
   }
 }
 
@@ -1463,7 +1616,7 @@ async function fillDriverSelects() {
   }
   const installed = state.installedDrivers || {};
   const opts = [
-    { value: 'auto', label: '自动选择（先试 IPP Everywhere，失败回退通用驱动）' },
+    { value: 'auto', label: '自动选择（优先匹配具体型号，失败回退通用驱动）' },
     { value: 'everywhere', label: 'IPP Everywhere（支持 IPP 2.0 的新机型）' },
     // 已安装驱动的 PPD 现在来自 apt 装包后 CUPS 自带的 model 名
     // （drv:///brlaser.drv/br1510.ppd 之类），可以直接交给 lpadmin -m。
@@ -1482,12 +1635,20 @@ async function fillDriverSelects() {
 function renderCandidates() {
   const box = $('#candidates');
   box.innerHTML = '';
-  if (!state.candidates.length) {
-    box.appendChild(el('div', { class: 'empty', text: '未发现局域网打印机。展开下方「手动填写设备地址」可直接接入。' }));
+  const list = state.scanMode === 'usb' ? state.usbPrinters : state.candidates;
+  if (!list.length) {
+    let text = '未发现局域网打印机。展开下方「手动填写设备地址」可直接接入，也可以切到「USB 直连」查看 USB 打印机。';
+    if (state.scanMode === 'usb') {
+      text = state.usbAvailable === false
+        ? `USB 打印机暂不可用：${state.usbReason || '当前应用没有 USB 设备访问权限。'}`
+        : '未发现 USB 打印机。请确认打印机已开机并通过 USB 直连 NAS，等待几秒后点右上角「重新扫描」。';
+    }
+    box.appendChild(el('div', { class: 'empty', text }));
     return;
   }
-  for (const c of state.candidates) {
+  for (const c of list) {
     const tags = el('div', { class: 'tags' }, [
+      isUsbCandidate(c) ? el('span', { class: 'badge ok', text: 'USB' }) : null,
       c.services?.includes('_ipp._tcp') ? el('span', { class: 'badge ok', text: 'IPP' }) : null,
       c.services?.includes('_pdl-datastream._tcp') ? el('span', { class: 'badge', text: '9100' }) : null,
       c.services?.includes('_printer._tcp') ? el('span', { class: 'badge', text: 'LPD' }) : null,
@@ -1500,7 +1661,12 @@ function renderCandidates() {
       el('div', { class: 'icon', text: '🖨' }),
       el('div', { class: 'info' }, [
         el('div', { class: 'name', text: c.title || c.makeModel || '未知打印机' }),
-        el('div', { class: 'sub', text: [c.makeModel, c.address].filter(Boolean).join(' · ') }),
+        el('div', {
+          class: 'sub',
+          text: isUsbCandidate(c)
+            ? [c.makeModel, c.serial ? `S/N ${c.serial}` : ''].filter(Boolean).join(' · ')
+            : [c.makeModel, c.address].filter(Boolean).join(' · '),
+        }),
         tags,
       ]),
       el('div', { class: 'actions' }, [
@@ -1550,58 +1716,69 @@ async function openDriverPicker(c) {
   }
   body.innerHTML = '';
 
-  // 健康检查结果先展示，helper 不可用时驱动装不上，要提前告知
-  let health = null;
-  try { health = await api('drivers/health'); } catch { /* 忽略 */ }
-  const canInstall = health ? health.canInstallDrivers !== false : true;
-  if (health && !health.ok) {
-    const bad = (health.checks || []).filter((x) => !x.ok);
-    body.appendChild(el('div', { class: 'driver-status bad' }, [
-      el('div', { text: '驱动安装环境不完整，联网安装可能失败：' }),
-      ...bad.map((x) => el('div', { style: 'margin-top:4px;font-size:11.5px', text: `· ${x.name}：${x.detail || '不可用'}` })),
-    ]));
-  }
-  // 普通用户运行形态（应用商店版）：装不了系统包，明确告诉用户该怎么做
-  if (!canInstall) {
-    body.appendChild(el('div', { class: 'driver-status warn' }, [
-      el('div', { text: '当前为普通用户运行形态，不能自动安装厂商驱动。' }),
-      el('div', { style: 'margin-top:4px;font-size:11.5px', text: '通用驱动（PCL / PostScript / PWG Raster）可直接使用；需要厂商驱动时，请在 NAS 上用管理员账号执行 apt-get install 安装对应 printer-driver-* 包，装好后回到这里点「重新扫描」。' }),
-    ]));
-  }
+  suggestions = suggestions.map((s) => ({
+    ...s,
+    selectedModel: s.generic ? s.model : (!s.uncovered && pickPpdFor(c, s.ppds || [])?.model),
+  }));
 
-  const rec = suggestions.find((s) => !s.uncovered);
-  const coveredCount = suggestions.filter((s) => !s.uncovered && !s.generic).length;
-  body.appendChild(el('div', { class: 'help', style: 'margin-bottom:10px' }, [
-    el('span', {
-      text: coveredCount
-        ? `推荐驱动：${rec.name}（共 ${coveredCount} 个厂商驱动覆盖此型号）`
-        : `未找到覆盖此型号的厂商驱动，建议先用通用驱动（推荐：${rec ? rec.name : 'Generic PCL'}）`,
-    }),
-  ]));
+  const rec = suggestions.find((s) => s.selectedModel);
+  const coveredCount = suggestions.filter((s) => s.selectedModel && !s.generic).length;
+  if (c.source === 'usb') {
+    // USB 的 PPD 不能靠 IPP 探测获取，默认让后端按 1284 设备 ID / 型号
+    // 自动挑已安装的精确 PPD，找不到再走 PCL/PostScript/PWG/raw 回退链。
+    body.appendChild(el('div', { class: 'driver-opt recommended' }, [
+      el('div', { class: 'info' }, [
+        el('div', { class: 'name' }, [
+          el('span', { text: '自动匹配驱动' }),
+          el('span', { class: 'badge ok', style: 'margin-left:8px', text: '推荐' }),
+        ]),
+        el('div', {
+          class: 'sub',
+          text: '按 USB 设备 ID 匹配已安装的具体型号驱动；匹配不到时依次回退通用 PCL、PostScript、PWG Raster 与 raw。',
+        }),
+      ]),
+      el('button', {
+        class: 'btn primary sm',
+        text: c.installed ? '更换' : '使用',
+        onclick: () => useDriver(c, { name: '自动匹配驱动', selectedModel: 'auto' }),
+      }),
+    ]));
+    body.appendChild(el('div', { class: 'help', style: 'margin:10px 0' }, [
+      el('span', {
+        text: coveredCount
+          ? `驱动库中有 ${coveredCount} 个厂商驱动覆盖此型号。通常直接用上面的自动匹配即可；也可以从下面手动指定。`
+          : '驱动库中没有直接覆盖此型号的厂商驱动。自动匹配会先尝试已安装的具体 PPD，再回退通用驱动；也可以在下面手动指定。',
+      }),
+    ]));
+  } else {
+    body.appendChild(el('div', { class: 'help', style: 'margin-bottom:10px' }, [
+      el('span', {
+        text: coveredCount
+          ? `推荐驱动：${rec.name}（共 ${coveredCount} 个厂商驱动覆盖此型号）`
+          : `未找到覆盖此型号的厂商驱动，建议先用通用驱动（推荐：${rec ? rec.name : 'Generic PCL'}）`,
+      }),
+    ]));
+  }
 
   for (const s of suggestions) {
     const isRec = s === rec;
-    const isGeneric = s.generic;
     const row = el('div', { class: `driver-opt${isRec ? ' recommended' : ''}${s.uncovered ? ' uncovered' : ''}` }, [
       el('div', { class: 'info' }, [
         el('div', { class: 'name' }, [
           el('span', { text: s.name }),
           isRec ? el('span', { class: 'badge ok', style: 'margin-left:8px', text: '推荐' }) : null,
           s.uncovered ? el('span', { class: 'badge warn', style: 'margin-left:6px', text: '不覆盖此型号' }) : null,
-          s.installed ? el('span', { class: 'badge ok', style: 'margin-left:6px', text: '已安装' }) : null,
+          s.ppds?.length ? el('span', { class: 'badge ok', style: 'margin-left:6px', text: '内置' }) : null,
         ]),
         el('div', { class: 'sub', text: [s.vendor, s.pkg, s.size ? fmtBytes(s.size) : '内置'].filter(Boolean).join(' · ') }),
         el('div', { class: 'sub', text: s.uncovered ? `${s.summary || ''}（${s.why}，强行使用可能打出乱码）` : (s.summary || '') }),
       ]),
       (() => {
-        // 需要装包但当前形态装不了：按钮禁用并说明原因，避免点了才报错
-        const needInstall = !s.installed && !isGeneric;
-        const blocked = needInstall && !canInstall;
+        const blocked = !s.selectedModel;
         return el('button', {
           class: isRec && !blocked ? 'btn primary sm' : 'btn sm',
-          text: blocked ? '需手动安装' : (s.installed || isGeneric ? '使用' : '安装并使用'),
+          text: blocked ? '未匹配型号' : '使用',
           disabled: blocked,
-          title: blocked ? `请先在 NAS 上执行：sudo apt-get install -y ${s.pkg}` : '',
           onclick: () => { if (!blocked) useDriver(c, s); },
         });
       })(),
@@ -1611,7 +1788,6 @@ async function openDriverPicker(c) {
   body.appendChild(el('div', { class: 'driver-log', id: 'driverLog', style: 'display:none' }));
 }
 
-/** 安装驱动（如需要）并接入打印机 */
 /**
  * 从装出来的 PPD 里挑最贴近设备的那一个。
  * 驱动包常一次给出几十个型号（brlaser 29 个、escpr 586 个），默认取第一个
@@ -1642,6 +1818,17 @@ function pickPpdFor(c, list) {
   return bestScore > 0 ? best : null;
 }
 
+/** 比较设备地址时忽略大小写、转义与 CUPS 追加的 interface 参数。 */
+function normalizeScanUri(uri) {
+  let s = String(uri || '').trim();
+  try { s = decodeURIComponent(s); } catch { /* 保持原样 */ }
+  return s
+    .replace(/([?&])interface=\d+&?/gi, '$1')
+    .replace(/\?&/g, '?')
+    .replace(/[?&]+$/g, '')
+    .toLowerCase();
+}
+
 async function useDriver(c, s) {
   const logBox = $('#driverLog');
   logBox.style.display = 'block';
@@ -1652,33 +1839,8 @@ async function useDriver(c, s) {
     logBox.scrollTop = logBox.scrollHeight;
   };
 
-  // generic 用内置 model；厂商驱动先装包，再从装出来的 PPD 里挑最贴近设备的那个
-  let model = '';
-  if (s.generic) {
-    write(`使用内置驱动：${s.name}`);
-    write(`  ${s.model}`);
-    model = s.model;
-  } else {
-    write(`安装驱动 ${s.name}（${s.pkg}）…`);
-    try {
-      const r = await api(`drivers/install`, { method: 'POST', body: { id: s.id } });
-      for (const line of r.log || []) write(line);
-      const list = r.ppds || [];
-      if (!list.length) {
-        write('该驱动包没有提供 PPD，改用通用驱动。');
-        model = 'drv:///cupsfilters.drv/pwgrast.ppd';
-      } else {
-        const best = pickPpdFor(c, list) || list[0];
-        model = best.model;
-        write(`选用 PPD：${best.label}`);
-        if (list.length > 1) write(`  （该驱动共 ${list.length} 个型号，已按设备名匹配）`);
-      }
-    } catch (err) {
-      write(`安装失败：${err.message}`);
-      write('可改用内置通用驱动继续接入。');
-      return;
-    }
-  }
+  const model = s.selectedModel;
+  write(`使用内置驱动：${s.name}（${model}）`);
 
   // 已接入的设备：换驱动要作用在现有的队列上，而不是再建一个同型号队列。
   // CUPS 的 `lpadmin -p 名字 -P ppd` 本身就是原地更新，所以只要沿用原队列名。
@@ -1686,7 +1848,8 @@ async function useDriver(c, s) {
   let uris = (c.uris || []).map((u) => u.uri);
   let isSwitch = false;
   if (c.installed) {
-    const hit = (state.printers || []).find((p) => p.deviceUri && uris.includes(p.deviceUri))
+    const hit = (state.printers || []).find((p) => p.deviceUri && uris.some((u) => normalizeScanUri(u) === normalizeScanUri(p.deviceUri)))
+      || (state.printers || []).find((p) => c.source === 'usb' && c.serial && /^usb:/i.test(p.deviceUri || '') && normalizeScanUri(p.deviceUri).includes(String(c.serial).toLowerCase()))
       || (state.printers || []).find((p) => (p.deviceUri || '').includes(c.address || '\u0000'));
     if (hit) {
       name = hit.name;
@@ -1761,6 +1924,7 @@ async function addPrinter() {
     await loadState();
     renderPrinterList();
     $('#printerSelect').value = body.name;
+    syncDropmenu($('#printerSelect'));
     onPrinterChange();
   } catch (err) {
     toast(err.message, 'err');
@@ -1854,7 +2018,7 @@ function jobNode(j, compact = false) {
     }
     actions.push(el('button', {
       class: 'btn sm', text: '重新打印',
-      onclick: () => reprint(j.id),
+      onclick: () => reprint(j),
     }));
   }
 
@@ -1888,13 +2052,18 @@ async function previewHistoryJob(j) {
   await openFilePreview(f, opts);
 }
 
-async function reprint(id) {
-  try {
-    await api(`jobs/${id}/action`, { method: 'POST', body: { action: 'reprint' } });
-    toast('已重新提交', 'ok');
-    await loadJobs();
-    switchTab('jobs');
-  } catch (err) { toast(err.message, 'err'); }
+function reprint(job) {
+  const files = job.files || [];
+  if (!files.length) return toast('原文件已不可用，无法重新打印', 'err');
+  const existing = new Set(state.files.map((f) => f.id));
+  state.files = [...files.filter((f) => {
+    if (existing.has(f.id)) return false;
+    existing.add(f.id);
+    return true;
+  }), ...state.files];
+  renderFiles();
+  switchTab('print');
+  toast('原文件已加入打印列表，请选择打印配置后手动开始打印', 'ok');
 }
 
 /* ---------------- 设置 ---------------- */
@@ -1961,7 +2130,7 @@ function renderInstalledDrivers(box, d) {
   const inst = d.installed || {};
   const ids = Object.keys(inst);
   if (!ids.length) {
-    box.appendChild(el('div', { class: 'empty', text: '尚未安装额外驱动。添加打印机时会自动匹配并安装；也可用内置通用驱动。' }));
+    box.appendChild(el('div', { class: 'empty', text: '暂无历史驱动安装记录。可在添加打印机时选择 CUPS 已有驱动或通用驱动。' }));
   } else {
     for (const id of ids) {
       const info = inst[id];
@@ -1971,17 +2140,6 @@ function renderInstalledDrivers(box, d) {
           el('div', { class: 'sub', text: [info.vendor, info.pkg, `${(info.ppds || []).length} 个 PPD`].filter(Boolean).join(' · ') }),
           el('div', { class: 'sub', text: `安装于 ${new Date(info.installedAt).toLocaleString('zh-CN')}` }),
         ]),
-        el('button', {
-          class: 'btn ghost sm',
-          text: '移除',
-          onclick: async () => {
-            try {
-              await api(`drivers/${id}`, { method: 'DELETE' });
-              toast('已移除驱动', 'ok');
-              loadDriverPanel();
-            } catch (err) { toast(err.message, 'err'); }
-          },
-        }),
       ]));
     }
   }
@@ -2005,12 +2163,6 @@ function renderInstalledDrivers(box, d) {
       st.appendChild(el('div', { class: 'driver-status bad', style: 'margin-top:8px' }, [
         el('div', { text: '驱动安装环境有问题：' }),
         ...bad.map((x) => el('div', { style: 'margin-top:4px;font-size:11.5px', text: `· ${x.name}：${x.detail || '不可用'}` })),
-      ]));
-    }
-    if (health.canInstallDrivers === false) {
-      st.appendChild(el('div', { class: 'driver-status warn', style: 'margin-top:8px' }, [
-        el('div', { text: '当前为普通用户运行形态，不自动安装厂商驱动。' }),
-        el('div', { style: 'margin-top:4px;font-size:11.5px', text: '通用驱动可正常使用。需要厂商驱动时，请在 NAS 上以管理员执行 apt-get install printer-driver-<厂商>，装完点「重新扫描」。' }),
       ]));
     }
   }
@@ -2156,6 +2308,7 @@ function syncPrintButton() {
 /* ---------------- 事件绑定 ---------------- */
 
 function bind() {
+  initDropmenus();
   $$('.tab').forEach((t) => t.addEventListener('click', () => switchTab(t.dataset.view)));
 
   $('#refreshBtn').addEventListener('click', async () => {
@@ -2214,7 +2367,10 @@ function bind() {
 
   $('#printerSelect').addEventListener('change', onPrinterChange);
   $('#printBtn').addEventListener('click', submitPrint);
-  $('#scanBtn').addEventListener('click', () => openScan());
+  $('#scanBtn').addEventListener('click', () => openScan(false, 'network'));
+  document.querySelectorAll('[data-scan-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => switchScanMode(btn.dataset.scanMode));
+  });
   $('#scanRefresh')?.addEventListener('click', () => openScan(true));
   $('#scanClose').addEventListener('click', () => $('#scanOverlay').classList.remove('show'));
   $('#previewClose').addEventListener('click', closePreview);
@@ -2291,7 +2447,6 @@ function bind() {
   $('#nasUp').addEventListener('click', () => {
     if (state.nas?.parent) nasOpen(state.nas.parent);
   });
-  $('#nasGrant').addEventListener('click', nasGrantCurrent);
   const nasInputEl = $('#nasInput');
   if (nasInputEl) {
     nasInputEl.addEventListener('keydown', (e) => {

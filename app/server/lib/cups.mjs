@@ -13,10 +13,12 @@ import { ippRequest, first, all, OPERATION, PRINTER_STATE, JOB_STATE } from './i
 const execFileAsync = promisify(execFile);
 
 const CUPS_SOCKET = '/run/cups/cups.sock';
+export const PPD_DIR = path.join(process.env.FNPRINT_CUPS_ROOT || '/', 'etc', 'ppd');
 const LPADMIN = '/usr/sbin/lpadmin';
 const LPINFO = '/usr/sbin/lpinfo';
 const LPOPTIONS = '/usr/bin/lpoptions';
 const LPSTAT = '/usr/bin/lpstat';
+const USB_BACKEND = '/usr/lib/cups/backend/usb';
 
 export class CupsError extends Error {
   constructor(message, detail) {
@@ -155,6 +157,7 @@ export function printerBlocker(printer) {
 
 /** 选择与 cupsd 通信的方式：优先本机 Unix Socket。 */
 export function connection() {
+  if (process.env.CUPS_SERVER) return { socketPath: process.env.CUPS_SERVER };
   try {
     const st = fs.statSync(CUPS_SOCKET);
     if (st.isSocket()) return { socketPath: CUPS_SOCKET };
@@ -443,7 +446,7 @@ async function addPrinter({ name, deviceUri, model, ppdPath, info, location, sha
   // ppdPath 优先：驱动库里编译好的 PPD 用绝对路径交给 lpadmin，
   // 免去把 PPD 复制进 /usr/share/cups/model（那需要 root）。
   if (ppdPath) args.push('-P', ppdPath);
-  else if (model) args.push('-m', model);
+  else args.push('-m', model || 'raw');
   if (info) args.push('-D', info);
   if (location) args.push('-L', location);
   args.push('-o', `printer-is-shared=${shared ? 'true' : 'false'}`);
@@ -458,8 +461,8 @@ async function addPrinter({ name, deviceUri, model, ppdPath, info, location, sha
 
   // lpadmin 对 PPD 生成失败仍返回 0（CUPS 只把错误写进 error_log），
   // 因此必须确认 PPD 真的落地，否则队列会变成没有纸型能力的 Local Raw Printer。
-  if (model || ppdPath) {
-    const ppd = `/etc/cups/ppd/${name}.ppd`;
+  if (ppdPath || (model && model !== 'raw')) {
+    const ppd = path.join(PPD_DIR, `${name}.ppd`);
     let size = 0;
     try { size = fs.statSync(ppd).size; } catch { size = 0; }
     if (size < 200) {
@@ -479,6 +482,210 @@ function fallbackModels() {
   ];
 }
 
+/** 从 1284 device-id 里取出厂商、型号与指令集。 */
+export function parseLpinfoUsb(text) {
+  const devices = [];
+  let cur = null;
+  const flush = () => {
+    if (!cur || !cur.uri) return;
+    const id = cur.deviceId || '';
+    const fields = {};
+    for (const part of id.split(';')) {
+      const sep = part.indexOf(':');
+      if (sep <= 0) continue;
+      const key = part.slice(0, sep).trim().toUpperCase();
+      const value = part.slice(sep + 1).trim();
+      if (key && value) fields[key] = value;
+    }
+    const fromUri = parseUsbUriParts(cur.uri);
+    const mfg = fields.MFG || fields.MANUFACTURER || fields.MANUFACTURE || fromUri.vendor || '';
+    const mdl = fields.MDL || fields.MODEL || fromUri.model || '';
+    let makeModel = cur.makeModel || '';
+    if (!makeModel || /^unknown/i.test(makeModel)) makeModel = [mfg, mdl].filter(Boolean).join(' ').trim();
+    const commands = (fields.CMD || fields.COMMANDS || fields.PDL || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s && !/^PJL$/i.test(s));
+    const device = {
+      source: 'usb',
+      service: 'usb',
+      title: makeModel || cur.info || `${mfg} ${mdl}`.trim() || cur.uri,
+      makeModel,
+      pdl: commands.join(','),
+      deviceId: id,
+      serial: fromUri.serial,
+      info: cur.info || '',
+      uri: cur.uri,
+    };
+    if (!devices.some((d) => sameUsbUri(d.uri, device.uri))) devices.push(device);
+  };
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trimEnd();
+    const head = line.match(/^\s*Device:\s+uri\s*=\s*(.+?)\s*$/);
+    if (head) {
+      flush();
+      // lpinfo 即使加了 --include-schemes usb，也会把 beh/http/socket 等
+      // network 后端作为 Device 打出来；它们不是 USB 设备，直接跳过。
+      cur = /^usb:/i.test(head[1])
+        ? { uri: head[1], makeModel: '', info: '', deviceId: '' }
+        : null;
+      continue;
+    }
+    if (!cur) continue;
+    const field = line.match(/^\s+(class|info|make-and-model|device-id|location)\s*=\s*(.*?)\s*$/);
+    if (field) {
+      if (field[1] === 'make-and-model') cur.makeModel = field[2];
+      else if (field[1] === 'info') cur.info = field[2];
+      else if (field[1] === 'device-id') cur.deviceId = field[2];
+    }
+  }
+  flush();
+  return devices;
+}
+
+/** lpinfo -l -v --include-schemes usb：只枚举 USB 打印机。 */
+async function listUsbDevices() {
+  const r = await run(LPINFO, ['-l', '-v', '--include-schemes', 'usb'], { timeout: 8000 });
+  if (!r.ok) return { devices: [], error: (r.stderr || '').trim() || 'USB 枚举失败' };
+  return { devices: parseLpinfoUsb(r.stdout), error: '' };
+}
+
+/** 当前容器是否具备访问 USB 打印机的结构条件。 */
+export function usbSupport() {
+  const reasons = [];
+  try {
+    fs.accessSync('/dev/bus/usb', fs.constants.R_OK);
+  } catch {
+    reasons.push('容器未映射 /dev/bus/usb');
+  }
+  try {
+    fs.accessSync(USB_BACKEND, fs.constants.X_OK);
+  } catch {
+    reasons.push('CUPS USB 后端不可执行');
+  }
+  return { available: reasons.length === 0, reason: reasons.join('；') };
+}
+
+/** 列出当前通过 USB 连接的打印机。 */
+export async function usbPrinters() {
+  return (await listUsbDevices()).devices;
+}
+
+function splitUsbUri(uri) {
+  const withoutScheme = String(uri || '').replace(/^usb:\/\//i, '');
+  const q = withoutScheme.indexOf('?');
+  const pathPart = q >= 0 ? withoutScheme.slice(0, q) : withoutScheme;
+  const query = q >= 0 ? withoutScheme.slice(q + 1) : '';
+  const slash = pathPart.indexOf('/');
+  return {
+    vendor: slash >= 0 ? pathPart.slice(0, slash) : pathPart,
+    model: slash >= 0 ? pathPart.slice(slash + 1) : '',
+    query,
+  };
+}
+
+function safeDecode(value) {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
+function parseUsbUriParts(uri) {
+  const parts = splitUsbUri(uri);
+  let serial = '';
+  try {
+    serial = new URLSearchParams(parts.query).get('serial') || '';
+  } catch { /* 保留空序列号 */ }
+  return {
+    vendor: safeDecode(parts.vendor.replace(/\+/g, ' ')),
+    model: safeDecode(parts.model.replace(/\+/g, ' ')),
+    serial: safeDecode(serial),
+  };
+}
+
+/** CUPS 可能给同一个 USB 地址补上 interface 参数，比较时忽略它。 */
+function canonicalUsbUri(uri) {
+  let s = String(uri || '').trim();
+  try { s = decodeURIComponent(s); } catch { /* 保持原样 */ }
+  s = s.replace(/([?&])interface=\d+&?/gi, '$1')
+    .replace(/\?&/g, '?')
+    .replace(/[?&]+$/g, '');
+  return s.toLowerCase();
+}
+
+function sameUsbUri(a, b) {
+  if (!a || !b) return false;
+  if (canonicalUsbUri(a) === canonicalUsbUri(b)) return true;
+  // 极少数固件会用不同符号拼型号，以 serial 为准给一次容错机会。
+  const pa = parseUsbUriParts(a);
+  const pb = parseUsbUriParts(b);
+  return !!pa.serial && pa.serial === pb.serial;
+}
+
+/** 型号名归一化：去掉厂商、series、驱动后缀和标点，便于跨 PPD 比较。 */
+const USB_VENDOR_WORDS = [
+  'hewlettpackard', 'konica', 'minolta', 'kyocera', 'samsung', 'lenovo',
+  'brother', 'epson', 'canon', 'xerox', 'lexmark', 'ricoh', 'toshiba',
+  'sharp', 'pantum', 'dell', 'oki', 'hp',
+];
+
+function normalizeUsbModelName(value) {
+  let s = String(value || '').toLowerCase();
+  s = s.split(/[,(]/)[0];
+  s = s.replace(/\s+-\s+.*$/, '');
+  s = s.replace(/\s+(using|foomatic|cups\+|hpcups|brlaser|escpr|foo2zjs|requires)\b.*$/, '');
+  s = s.replace(/\b(series|professional|pro)\b/g, '');
+  s = s.replace(/[^a-z0-9]/g, '');
+  for (const v of USB_VENDOR_WORDS) {
+    if (s.startsWith(v) && s.length > v.length + 2) {
+      s = s.slice(v.length);
+      break;
+    }
+  }
+  return s;
+}
+
+function usbDriverBonus(label, model) {
+  if (/foo2zjs/i.test(label)) return 35;
+  if (/brlaser/i.test(label)) return 30;
+  if (/escpr/i.test(label)) return 25;
+  if (/splix/i.test(label)) return 22;
+  if (/cjet|oki/i.test(label)) return 18;
+  if (/gutenprint/i.test(label)) return 12;
+  if (/hpcups/i.test(label)) return 8;
+  return 15;
+}
+
+/** 从已安装的 PPD 里挑出型号真正匹配的那一个。 */
+export function pickUsbPpdModels(probe, models) {
+  const names = [probe.makeModel, probe.title].map(normalizeUsbModelName).filter(Boolean);
+  if (!names.length) return [];
+  const generic = /sample\.drv|generic|universal|everywhere|pwgrast|\braw\b|lsb\/usr/i;
+  const scored = [];
+  for (const m of models) {
+    const label = String(m.label || '').toLowerCase();
+    if (generic.test(m.model) || generic.test(label)) continue;
+    // hpcups 的这些 PPD 需要额外闭源插件，容器里没有装，自动选择时跳过。
+    if (/requires proprietary plugin/i.test(label)) continue;
+    const ln = normalizeUsbModelName(label);
+    if (!ln) continue;
+    let match = 0;
+    for (const dn of names) {
+      if (!dn) continue;
+      if (ln === dn) match = Math.max(match, 100);
+      else if (dn.length >= 5 && ln.startsWith(dn)) match = Math.max(match, 85);
+      else if (ln.length >= 5 && dn.startsWith(ln)) match = Math.max(match, 75);
+      else if (dn.length >= 6 && ln.includes(dn)) match = Math.max(match, 65);
+    }
+    if (!match) continue;
+    scored.push({
+      model: m.model,
+      label: m.label,
+      score: match + usbDriverBonus(label, m.model) + Math.min(ln.length, 20) / 100,
+    });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 2).map(({ model, label, score }) => ({ model, label, score }));
+}
+
 /** 依据设备探测结果排列候选驱动。 */
 async function autoModelCandidates(deviceUri) {
   const probe = await probeDevice(deviceUri);
@@ -486,7 +693,17 @@ async function autoModelCandidates(deviceUri) {
   const formats = (probe.formats || []).join(' ').toLowerCase();
   const model = (probe.makeModel || '').toLowerCase();
   const isIpp = /^(ipp|ipps):/i.test(deviceUri);
+  const isUsb = /^usb:/i.test(deviceUri);
   const out = [];
+
+  // USB 打印机没有 IPP Everywhere 可以依赖，先按 1284 设备 ID / 型号
+  // 匹配已安装的具体 PPD（尤其 brlaser/escp/foo2zjs/splix），再退回通用链。
+  if (isUsb) {
+    const models = await driverList().catch(() => []);
+    for (const hit of pickUsbPpdModels(probe, models)) {
+      out.push({ model: hit.model, note: `型号匹配驱动（${hit.label}）` });
+    }
+  }
 
   // IPP 设备先试 IPP Everywhere：能拿到属性时纸型/双面选项最完整。
   if (isIpp) out.push({ model: 'everywhere', note: 'IPP Everywhere 自动驱动' });
@@ -543,6 +760,24 @@ async function probeDevice(deviceUri) {
     } catch {
       return info;
     }
+  }
+
+  // USB：lpinfo 的 1284 设备 ID 提供厂商、型号和指令集。
+  if (/^usb:/i.test(deviceUri)) {
+    try {
+      const found = (await listUsbDevices()).devices
+        .find((d) => sameUsbUri(d.uri, deviceUri) || sameUsbUri(d.uri, canonicalUsbUri(deviceUri)));
+      if (found) {
+        info.pdl = found.pdl || '';
+        info.makeModel = found.makeModel || found.title || '';
+        info.reachable = true;
+      }
+      if (!info.makeModel) {
+        const parts = parseUsbUriParts(deviceUri);
+        info.makeModel = [parts.vendor, parts.model].filter(Boolean).join(' ').trim();
+      }
+    } catch { /* 探测失败时仍允许使用通用驱动 */ }
+    return info;
   }
 
 
@@ -630,8 +865,7 @@ function statusTargets(deviceUri) {
  */
 export async function resolveDeviceUri(deviceUri) {
   if (!deviceUri) return { uri: deviceUri, changed: false };
-  const targets = statusTargets(deviceUri);
-  if (!targets.length) return { uri: deviceUri, changed: false };  // 非 IPP 类，原样返回
+  if (!/^(ipp|ipps|http|https):/i.test(deviceUri)) return { uri: deviceUri, changed: false };
 
   // 原地址能用就直接用，不要平白改配置。
   if (await queryDevice(deviceUri)) return { uri: deviceUri, changed: false };
@@ -886,10 +1120,39 @@ export async function discover({ force = false } = {}) {
   }
   // lpinfo -v 会把 CUPS 自己的 DNS-SD 浏览跑满（约 4 秒），而结果与 avahi 高度重叠。
   // 因此先只跑 avahi（约 1 秒）；avahi 一无所获时才补一次 lpinfo 兜底。
-  const [avahi, existing] = await Promise.all([avahiPrinters(), listPrinters().catch(() => [])]);
+  const [avahi, existing, usbList] = await Promise.all([
+    avahiPrinters(),
+    listPrinters().catch(() => []),
+    listUsbDevices().catch(() => ({ devices: [], error: '' })),
+  ]);
+  const usb = usbList.devices;
   const lpinfo = avahi.length ? [] : await lpinfoDevices().catch(() => []);
   const existingUris = new Set(existing.map((p) => p.deviceUri));
   const candidates = [];
+
+  // USB 打印机是直连设备，不会出现在 DNS-SD 广播里；单独列成候选。
+  for (const d of usb) {
+    const installed = existing.some((p) => sameUsbUri(p.deviceUri, d.uri));
+    candidates.push({
+      id: `usb-${Buffer.from(d.uri).toString('hex').slice(0, 24)}`,
+      source: 'usb',
+      title: d.makeModel || d.title,
+      makeModel: d.makeModel || d.title,
+      address: '',
+      port: 0,
+      service: 'usb',
+      services: ['usb'],
+      rp: '',
+      pdl: d.pdl,
+      deviceId: d.deviceId,
+      serial: d.serial || '',
+      color: false,
+      duplex: false,
+      uris: [{ uri: d.uri, label: 'USB 直连' }],
+      suggestedModel: 'auto',
+      installed,
+    });
+  }
 
   // 同一台物理打印机常同时广播 _ipp._tcp / _pdl-datastream._tcp / _printer._tcp，
   // 按「地址 + 型号」合并成一张卡片，避免界面出现三条重复设备。
@@ -997,7 +1260,14 @@ export async function discover({ force = false } = {}) {
     });
   }
 
-  const result = { candidates, printers: existing, scannedAt: Date.now() };
+  const usbState = usbSupport();
+  const result = {
+    candidates,
+    printers: existing,
+    scannedAt: Date.now(),
+    usbAvailable: usbState.available,
+    usbReason: usbList.error || usbState.reason || '',
+  };
   discoverCache = { at: Date.now(), data: result };
   return result;
 }

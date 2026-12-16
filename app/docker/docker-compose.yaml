@@ -1,0 +1,45 @@
+services:
+  print:
+    image: ghcr.io/wintsa123/fnprint:0.3.2
+    pull_policy: missing
+    container_name: fnprint-service
+    user: "${TRIM_UID}:${TRIM_GID}"
+    group_add:
+      - "${FNPRINT_GATEWAY_GID:-${TRIM_GID}}"
+      - "${FNPRINT_USB_GID:-7}"
+    network_mode: host
+    init: true
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /run/avahi-daemon:uid=${TRIM_UID},gid=${TRIM_GID},mode=0700
+      - /run/fnprint:uid=${TRIM_UID},gid=${TRIM_GID},mode=0700
+    environment:
+      TRIM_PKGVAR: ${TRIM_PKGVAR}
+      SOCKET_PATH: /run/fnprint-gateway/app.sock
+      GATEWAY_PREFIX: /app/fnprint
+      SOCKET_GID: ${FNPRINT_GATEWAY_GID:-${TRIM_GID}}
+      TRIM_DATA_SHARE_PATHS: ${TRIM_APPDEST_VOL}/@appshare/fnprint/inbox:${TRIM_APPDEST_VOL}/@appshare/fnprint/archive
+      TRIM_DATA_ACCESSIBLE_PATHS: ${TRIM_APPDEST_VOL}/@appshare/fnprint/inbox:${TRIM_APPDEST_VOL}/@appshare/fnprint/archive
+      TZ: ${TRIM_SYS_TIMEZONE:-Asia/Shanghai}
+    volumes:
+      - "${TRIM_APPDEST}:/run/fnprint-gateway"
+      - "${TRIM_PKGVAR}:${TRIM_PKGVAR}"
+      - "${TRIM_APPDEST_VOL}/@appshare/fnprint/inbox:${TRIM_APPDEST_VOL}/@appshare/fnprint/inbox"
+      - "${TRIM_APPDEST_VOL}/@appshare/fnprint/archive:${TRIM_APPDEST_VOL}/@appshare/fnprint/archive"
+      # 必须用 bind mount 而不是 devices:。Docker 的 devices: 会在容器创建时把
+      # /dev/bus/usb 复制成容器内的一组静态节点，容器启动后再插入的打印机
+      # 不会出现在容器里；bind mount 才能把热插拔节点实时带进容器。
+      - "/dev/bus/usb:/dev/bus/usb"
+    device_cgroup_rules:
+      # 允许访问 USB 字符设备（主设备号 189）；具体设备节点的归属和权限
+      # 仍由宿主机 udev 规则与容器 lp 组控制。
+      - "c 189:* rwm"
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get({socketPath:process.env.SOCKET_PATH,path:'/healthz'},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 6

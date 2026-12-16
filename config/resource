@@ -1,4 +1,7 @@
 {
+  "docker-project": {
+    "projects": [{ "name": "fnprint", "path": "docker" }]
+  },
   "data-share": {
     "shares": [
       {

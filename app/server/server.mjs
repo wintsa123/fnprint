@@ -24,7 +24,12 @@ const SOCKET_PATH = process.env.SOCKET_PATH || path.join(process.env.TRIM_APPDES
 const DIRECT_PORT = Number(process.env.FNPRINT_DIRECT_PORT || 0);
 const MAX_UPLOAD = Number(process.env.FNPRINT_MAX_UPLOAD || 4 * 1024 * 1024 * 1024);
 
-const VERSION = '0.2.7';
+const VERSION = '0.3.2';
+const CUPS_INSTANCE = process.env.FNPRINT_CUPS_ROOT ? 'docker' : undefined;
+
+function hasLiveJob(job) {
+  return job?.cupsId && job.cupsInstance === CUPS_INSTANCE;
+}
 
 /** 终态：这些状态下的作业不可能再被取消/暂停/恢复。 */
 const TERMINAL_STATUS = ['completed', 'canceled', 'failed'];
@@ -110,9 +115,10 @@ function nowIso() {
  *  1) 网关：X-Trim-Userid 存在即视为已登录，X-Trim-Isadmin / X-Trim-Username 提供身份信息。
  *  2) 直连：Authorization: Bearer <token>，或 ?token= / Cookie fnprint_token。
  */
-function authenticate(req, url) {
-  const uid = req.headers['x-trim-userid'];
-  if (uid && /^\d+$/.test(String(uid))) {
+function authenticate(req, url, isDirect) {
+  if (!isDirect) {
+    const uid = req.headers['x-trim-userid'];
+    if (!uid || !/^\d+$/.test(String(uid))) return null;
     return {
       via: 'gateway',
       userId: String(uid),
@@ -458,19 +464,20 @@ async function handleApi(req, res, url, auth) {
     const cfg = store.getConfig();
     const manifest = await drivers.loadManifest(cfg.drivers?.manifestUrl || '');
     const installed = drivers.installedDrivers();
+    const models = await cups.driverList();
     return json(res, 200, {
       ok: true,
-      drivers: await cups.driverList(),
+      drivers: models,
       manifest,
       installed: installed.drivers || {},
       localPpd: drivers.installedPpdList(),
-      health: await drivers.driverHealth(),
+      health: drivers.driverHealth(models),
     });
   }
 
-  /* ---- 驱动安装（联网获取） ---- */
+  /* ---- 驱动查询 ---- */
   if (p === '/drivers/health' && method === 'GET') {
-    return json(res, 200, { ok: true, ...(await drivers.driverHealth()) });
+    return json(res, 200, { ok: true, ...drivers.driverHealth(await cups.driverList()) });
   }
 
   if (p === '/drivers/manifest' && method === 'GET') {
@@ -489,6 +496,7 @@ async function handleApi(req, res, url, auth) {
       pdl: body.pdl || '',
       formats: body.formats || [],
     });
+    const models = await cups.driverList();
     const installed = drivers.installedDrivers().drivers || {};
     return json(res, 200, {
       ok: true,
@@ -503,6 +511,7 @@ async function handleApi(req, res, url, auth) {
         generic: !d.pkg,
         model: d.model || '',
         installed: Boolean(installed[d.id]),
+        ppds: d.pkg ? drivers.bundledModels(d, models) : [],
         uncovered: d.uncovered === true,
         why: d.why || '',
       })),
@@ -511,30 +520,12 @@ async function handleApi(req, res, url, auth) {
 
   if (seg[0] === 'drivers' && seg[1] === 'install' && method === 'POST') {
     if (!auth.isAdmin) return fail(res, 403, '需要管理员权限');
-    const body = await readJson(req);
-    const id = String(body.id || '').trim();
-    if (!id) return fail(res, 400, '缺少驱动 id');
-    const cfg = store.getConfig();
-    const manifest = await drivers.loadManifest(cfg.drivers?.manifestUrl || '');
-    const logs = [];
-    try {
-      const result = await drivers.installDriver(manifest, id, (m) => logs.push(m));
-      log(`[driver] 安装 ${id} 完成：${(result.ppds || []).length} 个 PPD`);
-      return json(res, 200, { ok: true, ...result, log: logs });
-    } catch (err) {
-      log(`[driver] 安装 ${id} 失败：${err.message}`);
-      return json(res, 500, { ok: false, error: err.message, log: logs });
-    }
+    return fail(res, 403, '请选择容器内置驱动');
   }
 
   if (seg[0] === 'drivers' && seg.length === 2 && method === 'DELETE') {
     if (!auth.isAdmin) return fail(res, 403, '需要管理员权限');
-    try {
-      const result = await drivers.removeDriver(seg[1]);
-      return json(res, 200, { ok: true, ...result });
-    } catch (err) {
-      return fail(res, 400, err.message);
-    }
+    return fail(res, 403, '驱动随应用版本更新');
   }
 
   if (seg[0] === 'printers' && seg.length === 1 && method === 'POST') {
@@ -670,7 +661,7 @@ async function handleApi(req, res, url, auth) {
     if (printerName) {
       printer = await cups.getPrinter(printerName).catch(() => null);
       caps = printer?.capabilities || null;
-      if (wantImpose) ppd = await printerPpd(printerName);
+      if (wantImpose) ppd = printerPpd(printerName);
     }
 
     // 参数 → IPP 名（media/number-up 等），复用 buildIppAttrs 的翻译规则
@@ -743,16 +734,13 @@ async function handleApi(req, res, url, auth) {
 
   /* ---- NAS 文件浏览 ---- */
   // 让用户直接在网页里挑 NAS 上已有的文件，不必先下载再上传。
-  // 权限：fnOS 的 /vol1 是 Trim-ACL 模型，POSIX setfacl 无效，
-  // 授权必须走特权 helper（见 browse.mjs 注释）。
   if (p === '/browse/roots' && method === 'GET') {
     const roots = browse.roots();
     return json(res, 200, {
       ok: true,
       roots,
       authorized: browse.authorizedPaths(),
-      // 前端据此提示「去应用设置里授权目录」
-      hint: roots.length ? '' : '还没有授权任何目录。请到「飞牛应用中心 → 打印中心 → 设置 → 授权目录」添加要打印的文件所在文件夹。',
+      hint: roots.length ? '' : '共享目录不可用，请使用本地上传。',
     });
   }
 
@@ -768,21 +756,18 @@ async function handleApi(req, res, url, auth) {
           name: r.label, path: r.path, dir: true, size: 0, mtime: 0,
           readable: true, printable: false, root: r.key, hint: r.hint,
         })),
-        hint: roots.length ? '' : '还没有授权任何目录，请到应用设置的「授权目录」里添加。',
+        hint: roots.length ? '' : '共享目录不可用，请使用本地上传。',
       });
     }
     const listed = await browse.listDir(target);
     return json(res, 200, listed);
   }
 
-  // 授权由系统管理：manifest 的 disable_authorization_path=false 会让应用设置页
-  // 出现「授权目录」，用户在那里添加，结果进 TRIM_DATA_ACCESSIBLE_PATHS。
-  // 应用自己改 ACL（trimacl/setfacl）已被验证为不该走的路，这里只做说明。
   if (p === '/browse/grant' && method === 'POST') {
     return json(res, 200, {
       ok: false,
       manual: true,
-      error: '请在「飞牛应用中心 → 打印中心 → 设置 → 授权目录」中添加需要的文件夹，系统会自动授权给应用。',
+      error: '请从打印中心的共享目录选择文件，或直接上传。',
       authorized: browse.authorizedPaths(),
     });
   }
@@ -933,17 +918,18 @@ async function handleApi(req, res, url, auth) {
     const liveMap = new Map(live.map((j) => [`${j.cupsPrinter}-${j.cupsId}`, j]));
     const merged = stored.map((j) => {
       const key = `${j.printer}-${j.cupsId}`;
-      const l = j.cupsId ? liveMap.get(key) : null;
+      const l = hasLiveJob(j) ? liveMap.get(key) : null;
       return l ? { ...j, live: l, status: mapJobStatus(l.cupsState, j.status) } : j;
     });
     // 未在本地历史里的外部作业也显示出来
-    const extra = live.filter((l) => !stored.some((j) => j.cupsId === l.cupsId && j.printer === l.cupsPrinter));
+    const extra = live.filter((l) => !stored.some((j) => hasLiveJob(j) && j.cupsId === l.cupsId && j.printer === l.cupsPrinter));
     return json(res, 200, { ok: true, jobs: merged, external: extra.map((l) => ({ ...l, external: true })) });
   }
 
   if (seg[0] === 'jobs' && seg.length === 2 && method === 'DELETE') {
     const job = store.getStoredJob(seg[1]);
-    if (job?.cupsId) await cups.cancelJob(job.cupsId).catch(() => {});
+    if (job?.cupsId && !hasLiveJob(job)) return fail(res, 409, '旧打印队列的作业只能在原打印服务中取消');
+    if (hasLiveJob(job)) await cups.cancelJob(job.cupsId).catch(() => {});
     store.updateStoredJob(seg[1], { status: 'canceled', message: '已取消', updatedAt: Date.now() });
     return json(res, 200, { ok: true });
   }
@@ -956,7 +942,7 @@ async function handleApi(req, res, url, auth) {
     if (TERMINAL_STATUS.includes(job.status)) {
       return json(res, 200, { ok: true, already: true, status: job.status });
     }
-    if (!job.cupsId) return fail(res, 409, '作业尚未提交到 CUPS');
+    if (!hasLiveJob(job)) return fail(res, 409, '当前打印队列没有该作业');
     await cups.cancelJob(job.cupsId);
     store.updateStoredJob(job.id, { status: 'canceled', message: '已取消', updatedAt: Date.now() });
     return json(res, 200, { ok: true });
@@ -964,7 +950,7 @@ async function handleApi(req, res, url, auth) {
 
   if (seg[0] === 'jobs' && seg[2] === 'action' && method === 'POST') {
     const job = store.getStoredJob(seg[1]);
-    if (!job || !job.cupsId) return fail(res, 404, '作业不存在');
+    if (!job) return fail(res, 404, '作业不存在');
     const body = await readJson(req);
     if (body.action === 'reprint') {
       if (!job.files?.length) return fail(res, 409, '原始文件已清理，无法重打');
@@ -979,6 +965,7 @@ async function handleApi(req, res, url, auth) {
       }));
       return json(res, 202, { ok: true, job: next });
     }
+    if (!hasLiveJob(job)) return fail(res, 409, '当前打印队列没有该作业');
     await cups.jobAction(job.cupsId, body.action);
     store.updateStoredJob(job.id, { message: `已${body.action === 'hold' ? '暂停' : body.action === 'release' ? '恢复' : '重试'}`, updatedAt: Date.now() });
     return json(res, 200, { ok: true });
@@ -1106,25 +1093,16 @@ function removeFile(meta) {
 /* 预览                                                               */
 /* ------------------------------------------------------------------ */
 
-/**
- * 取打印机的 PPD 用于「打印效果预览」。
- * PPD 在 /etc/cups/ppd 下是 root:lp 0640，fnprint 通常读不到，
- * 通过特权 helper 复制一份到 /vol1/@appdata/fnprint/ppd 再读。
- * 复制后 1 小时内复用，避免每次预览都 sudo。
- */
-const PPD_CACHE_TTL = 3600 * 1000;
-async function printerPpd(printerName) {
-  if (!printerName) return null;
-  // 与 helper 的 export-ppd 落点保持一致：${TRIM_PKGVAR}/ppd（不是 data 子目录）
-  const dir = path.join(process.env.TRIM_PKGVAR || store.DATA_DIR, 'ppd');
-  const dest = path.join(dir, `${printerName}.ppd`);
-  try {
-    const st = fs.statSync(dest);
-    if (Date.now() - st.mtimeMs < PPD_CACHE_TTL && st.size > 200) return dest;
-  } catch { /* 不存在，继续导出 */ }
-  const r = await convert.run('/usr/bin/sudo', ['-n', drivers.HELPER, 'export-ppd', printerName], { timeout: 20000 });
-  if (!r.ok) return fs.existsSync(dest) ? dest : null;
-  return fs.existsSync(dest) ? dest : null;
+function printerPpd(printerName) {
+  if (!/^[A-Za-z0-9_.-]{1,127}$/.test(printerName || '')) return null;
+  for (const dir of [cups.PPD_DIR, path.join(process.env.TRIM_PKGVAR || store.DATA_DIR, 'ppd')]) {
+    const ppd = path.join(dir, `${printerName}.ppd`);
+    try {
+      fs.accessSync(ppd, fs.constants.R_OK);
+      if (fs.statSync(ppd).size > 200) return ppd;
+    } catch { /* 使用下一份可读 PPD */ }
+  }
+  return null;
 }
 
 /**
@@ -1379,6 +1357,7 @@ async function runJob(jobId, metas, printer, options) {
     store.updateStoredJob(jobId, {
       status: 'queued',
       cupsId: result.cupsId,
+      cupsInstance: CUPS_INSTANCE,
       pages,
       applied: built.applied,
       dropped: built.dropped,
@@ -1445,6 +1424,10 @@ async function reconcileJobs() {
     try {
       if (!job.cupsId) {
         store.updateStoredJob(job.id, { status: 'failed', message: '作业未提交到打印机', updatedAt: Date.now() });
+        continue;
+      }
+      if (!hasLiveJob(job)) {
+        store.updateStoredJob(job.id, { status: 'failed', message: '该作业属于升级前的打印服务，请在原队列查看结果', updatedAt: Date.now() });
         continue;
       }
       const live = await cups.getJob(job.cupsId);
@@ -1691,7 +1674,7 @@ async function handleRequest(req, res, url, isDirect) {
   }
 
   if (pathname.startsWith('/api/')) {
-    const auth = authenticate(req, url);
+    const auth = authenticate(req, url, isDirect);
     if (!auth) {
       return fail(res, 401, isDirect ? '需要令牌登录' : '未通过网关认证', { direct: isDirect });
     }
@@ -1714,28 +1697,27 @@ function prepareSocket() {
   fs.mkdirSync(path.dirname(SOCKET_PATH), { recursive: true });
 }
 
-function afterSocketListen() {
-  try {
-    const gid = Number(process.env.SOCKET_GID || 0);
-    if (gid) {
-      fs.chownSync(SOCKET_PATH, -1, gid);
-      fs.chmodSync(SOCKET_PATH, 0o660);
-    } else {
-      fs.chmodSync(SOCKET_PATH, 0o666);
-    }
-  } catch (err) {
-    log(`设置 socket 权限失败：${err.message}`);
-  }
-}
-
 async function main() {
   prepareSocket();
   const server = createServer(false);
-  server.listen(SOCKET_PATH, () => {
-    afterSocketListen();
-    log(`服务已启动 socket=${SOCKET_PATH} version=${VERSION}`);
-    console.log(`fnprint listening on ${SOCKET_PATH}`);
-  });
+  const gid = process.env.SOCKET_GID;
+  const umask = process.umask(0o077);
+  try {
+    server.listen(SOCKET_PATH, () => {
+      try {
+        if (gid) fs.chownSync(SOCKET_PATH, -1, Number(gid));
+        fs.chmodSync(SOCKET_PATH, gid ? 0o660 : 0o600);
+      } catch (err) {
+        log(`设置网关 socket 权限失败：${err.message}`);
+        console.error(err);
+        process.exit(1);
+      }
+      log(`服务已启动 socket=${SOCKET_PATH} version=${VERSION}`);
+      console.log(`fnprint listening on ${SOCKET_PATH}`);
+    });
+  } finally {
+    process.umask(umask);
+  }
   server.on('error', (err) => {
     log(`socket 监听失败：${err.message}`);
     console.error(err);

@@ -1,17 +1,4 @@
-// NAS 文件浏览：让用户在网页里挑 NAS 上已有的文件，不必先下载再上传。
-//
-// 权限模型（重要，别再走弯路）：
-//   飞牛 fnOS 不鼓励应用自己去改文件权限。正确做法是 manifest 里设置
-//   `disable_authorization_path = false`，让应用设置页出现「授权目录」，
-//   用户自己把要看/要写的目录加进来。系统会把授权结果写进环境变量
-//   TRIM_DATA_ACCESSIBLE_PATHS（多个路径用 : 分隔），应用只读这个变量，
-//   不再需要 trimacl / setfacl。
-//
-//   已在本机验证：trim.music、Online3DViewer、fndepot、trim.media 的
-//   进程环境里都能看到 TRIM_DATA_ACCESSIBLE_PATHS=/vol1/1000/xxx。
-//
-//   因此本模块的边界就是这个变量：列目录只允许落在授权路径之内，
-//   授权/收回交给系统界面，应用不做。
+// NAS 文件浏览只访问 Compose 挂载的打印中心共享目录。
 
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -35,7 +22,7 @@ const PRINTABLE_EXT = new Set([
   '.html', '.htm', '.xhtml',
 ]);
 
-/** 用户通过应用设置授权的目录列表（去重、去空、只留存在的）。 */
+/** 应用可浏览的目录列表。 */
 export function authorizedPaths() {
   const raw = process.env.TRIM_DATA_ACCESSIBLE_PATHS || '';
   const out = [];
@@ -51,21 +38,19 @@ export function authorizedPaths() {
   return out;
 }
 
-/**
- * 浏览入口。每个授权目录一个入口；没有授权时返回空数组，
- * 前端据此提示用户去「应用设置 → 授权目录」添加。
- */
+/** 每个可访问的共享目录对应一个浏览入口。 */
 export function roots() {
-  return authorizedPaths().map((p) => {
-    let isDir = false;
-    try { isDir = fs.statSync(p).isDirectory(); } catch { /* 不存在就算了 */ }
-    return {
-      key: `auth-${p.replace(/\//g, '-')}`,
-      label: path.basename(p) || p,
+  return authorizedPaths().flatMap((p) => {
+    try {
+      if (!fs.statSync(p).isDirectory() || !canEnter(p)) return [];
+    } catch { return []; }
+    return [{
+      key: `auth-${p.replaceAll('/', '-')}`,
+      label: path.basename(p),
       hint: p,
       path: p,
-      dir: isDir,
-    };
+      dir: true,
+    }];
   });
 }
 
@@ -84,7 +69,13 @@ export function resolveTarget(input) {
   const raw = String(input || '').trim();
   if (!raw || !raw.startsWith('/') || raw.includes('\0')) return null;
   const norm = path.resolve(raw);
-  return inScope(norm) ? norm : null;
+  if (!inScope(norm)) return null;
+  try {
+    const real = fs.realpathSync(norm);
+    return inScope(real) ? real : null;
+  } catch {
+    return null;
+  }
 }
 
 function isPrintable(name) {
@@ -138,6 +129,7 @@ export async function listDir(dirPath) {
   for (const name of names) {
     if (name.startsWith('.') || HIDE_NAMES.has(name)) continue;
     const full = path.join(dir, name);
+    if (!resolveTarget(full)) continue;
     let s;
     try {
       s = await fsp.stat(full);
