@@ -176,10 +176,13 @@ function syncDropmenu(sel) {
   menu.trigger.disabled = sel.disabled;
   menu.trigger.classList.toggle('has-value', !!selected);
   menu.list.replaceChildren(...Array.from(sel.options, (option) => {
+    // 隐藏的占位项只用于让触发按钮显示动作名称，不应出现在展开的菜单里。
+    if (option.hidden) return null;
     const item = el('button', {
       type: 'button', class: `dropmenu-option${option.value === sel.value ? ' selected' : ''}`,
       role: 'option', 'aria-selected': option.value === sel.value ? 'true' : 'false',
       disabled: option.disabled,
+      title: option.title || null,
       text: option.textContent,
       onclick: () => {
         sel.value = option.value;
@@ -189,7 +192,7 @@ function syncDropmenu(sel) {
       },
     });
     return item;
-  }));
+  }).filter(Boolean));
 }
 
 function closeDropmenus(returnFocus = false) {
@@ -206,12 +209,13 @@ function closeDropmenus(returnFocus = false) {
 
 function initDropmenus() {
   for (const sel of $$('select:not(.dropmenu-source)')) {
+    const isActionMenu = sel.classList.contains('action-menu-select');
     const label = $$('label[for]').find((item) => item.htmlFor === sel.id);
     const labelledby = label ? (label.id || (label.id = `${sel.id}Label`)) : null;
     const trigger = el('button', {
       type: 'button', class: 'dropmenu-trigger', role: 'combobox', 'aria-haspopup': 'listbox',
       'aria-controls': `${sel.id}Dropmenu`,
-      'aria-expanded': 'false', 'aria-labelledby': labelledby, 'aria-label': label ? null : sel.id,
+      'aria-expanded': 'false', 'aria-labelledby': labelledby, 'aria-label': label ? null : (sel.getAttribute('aria-label') || sel.id),
       onclick: () => {
         const menu = sel._dropmenu.root;
         const opening = !menu.classList.contains('open');
@@ -224,9 +228,10 @@ function initDropmenus() {
           const roomBelow = window.innerHeight - rect.bottom - 16;
           const roomAbove = rect.top - 16;
           const openAbove = roomBelow < 180 && roomAbove > roomBelow;
+          const menuWidth = Math.max(rect.width, isActionMenu ? 168 : 0);
           list.style.position = 'fixed';
-          list.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - rect.width - 8))}px`;
-          list.style.width = `${rect.width}px`;
+          list.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8))}px`;
+          list.style.width = `${menuWidth}px`;
           list.style.maxHeight = `${Math.max(96, Math.min(260, openAbove ? roomAbove : roomBelow))}px`;
           list.style.top = openAbove ? 'auto' : `${rect.bottom + 6}px`;
           list.style.bottom = openAbove ? `${window.innerHeight - rect.top + 6}px` : 'auto';
@@ -242,7 +247,8 @@ function initDropmenus() {
         }
       },
     });
-    const list = el('div', { id: `${sel.id}Dropmenu`, class: 'dropmenu-list', role: 'listbox', hidden: true,
+    const list = el('div', {
+      id: `${sel.id}Dropmenu`, class: `dropmenu-list${isActionMenu ? ' action-menu-list' : ''}`, role: 'listbox', hidden: true,
       onkeydown: (event) => {
         const items = Array.from(list.querySelectorAll('.dropmenu-option:not(:disabled)'));
         const current = items.indexOf(document.activeElement);
@@ -258,7 +264,7 @@ function initDropmenus() {
         items[next]?.focus();
       },
     });
-    const root = el('div', { class: 'dropmenu' }, [trigger, list]);
+    const root = el('div', { class: `dropmenu${isActionMenu ? ' action-menu' : ''}` }, [trigger, list]);
     root._select = sel;
     sel.classList.add('dropmenu-source');
     sel.tabIndex = -1;
@@ -1378,7 +1384,41 @@ async function submitPrint() {
 
 /* ---------------- 打印机页 ---------------- */
 
+/**
+ * 打印机行的“打印测试页”菜单。
+ * 第一项沿用应用生成的一页测试页；第二项让打印机执行自己的原生自检。
+ */
+function printerTestMenu(p) {
+  const supported = Boolean(p.nativeTest?.supported);
+  const select = el('select', {
+    class: 'action-menu-select',
+    id: `printerTest-${p.name}`,
+    'aria-label': `测试打印机 ${p.name}`,
+    onchange: () => {
+      const action = select.value;
+      // 这是一组动作，不是选项；执行后回到占位文案，避免菜单显示上次动作。
+      select.value = '';
+      syncDropmenu(select);
+      if (action === 'page') printTestPage(p);
+      else if (action === 'native') printNativeTestPage(p);
+    },
+  }, [
+    el('option', { value: '', text: '打印测试页', disabled: true, hidden: true }),
+    el('option', { value: 'page', text: '打印测试 1 页' }),
+    el('option', {
+      value: 'native',
+      text: '打印机原生打印测试',
+      disabled: !supported,
+      title: supported ? '发送打印机自带的自检命令' : '当前驱动未提供原生自检命令',
+    }),
+  ]);
+  select.value = '';
+  return select;
+}
+
 function renderPrinterList() {
+  // 已打开的下拉列表会被临时挂到 body 上，重绘前先收回去，避免留下悬空菜单。
+  closeDropmenus();
   const box = $('#printerList');
   box.innerHTML = '';
   if (!state.printers.length) {
@@ -1429,7 +1469,7 @@ function renderPrinterList() {
       ]),
       el('div', { class: 'actions' }, [
         isDefault ? null : el('button', { class: 'btn sm', text: '设为默认', onclick: () => setDefault(p.name) }),
-        el('button', { class: 'btn sm', text: '打印测试页', onclick: () => printTestPage(p) }),
+        printerTestMenu(p),
         el('button', {
           class: 'btn sm',
           text: p.state === 'stopped' ? '恢复' : '暂停',
@@ -1440,6 +1480,8 @@ function renderPrinterList() {
     ]);
     box.appendChild(node);
   }
+  // 打印机列表是动态重绘的，新出现的 select 需要再次包成自绘下拉。
+  initDropmenus();
 }
 
 async function setDefault(name) {
@@ -1487,6 +1529,14 @@ async function printTestPage(p) {
       },
     });
     toast('测试页已提交', 'ok');
+    await loadJobs();
+  } catch (err) { toast(err.message, 'err'); }
+}
+
+async function printNativeTestPage(p) {
+  try {
+    await api(`printers/${encodeURIComponent(p.name)}/native-test`, { method: 'POST' });
+    toast('原生测试页已提交', 'ok');
     await loadJobs();
   } catch (err) { toast(err.message, 'err'); }
 }

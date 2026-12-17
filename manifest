@@ -1,5 +1,5 @@
 appname                    = fnprint
-version                    = 0.3.2
+version                    = 0.3.3
 display_name               = 打印中心
 desc                       = 局域网打印机接入与远程文件打印。通过飞牛统一网关（局域网、fnConnect 远程、公网反向代理）或可选的令牌直连端口，上传或拉取文件后按打印机能力设置纸张、双面、份数、每张页数、页码范围、缩放、方向等参数打印。支持队列管理、任务历史与共享目录投递。
 source                     = thirdparty
@@ -15,4 +15,4 @@ desktop_applaunchname      = fnprint.main
 ctl_stop                   = true
 checkport                  = false
 disable_authorization_path = true
-changelog                  = 0.3.2：新增 USB 直连打印机接入，自动发现 USB 打印机并按型号匹配驱动，支持手动选择驱动。
+changelog                  = 0.3.3：打印机测试页改为下拉菜单，支持打印 1 页测试页或发送打印机原生自检。

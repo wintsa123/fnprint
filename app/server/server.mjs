@@ -24,7 +24,7 @@ const SOCKET_PATH = process.env.SOCKET_PATH || path.join(process.env.TRIM_APPDES
 const DIRECT_PORT = Number(process.env.FNPRINT_DIRECT_PORT || 0);
 const MAX_UPLOAD = Number(process.env.FNPRINT_MAX_UPLOAD || 4 * 1024 * 1024 * 1024);
 
-const VERSION = '0.3.2';
+const VERSION = '0.3.3';
 const CUPS_INSTANCE = process.env.FNPRINT_CUPS_ROOT ? 'docker' : undefined;
 
 function hasLiveJob(job) {
@@ -591,6 +591,50 @@ async function handleApi(req, res, url, auth) {
     const body = await readJson(req);
     await cups.controlPrinter(name, body.action);
     return json(res, 200, { ok: true, printer: await cups.getPrinter(name) });
+  }
+
+  if (seg[0] === 'printers' && seg[2] === 'native-test' && method === 'POST') {
+    const name = decodeURIComponent(seg[1]);
+    const printer = await cups.getPrinter(name);
+    if (!printer) return fail(res, 404, `打印机 ${name} 不存在`);
+    if (!printer.nativeTest?.supported) {
+      return fail(res, 409, '这台打印机的当前驱动不支持原生自检，请使用“打印测试 1 页”');
+    }
+    const blocker = cups.printerBlocker(printer);
+    if (blocker.blocked) {
+      return fail(res, 409, blocker.title, {
+        detail: blocker.detail,
+        reasons: printer.stateReasons || [],
+      });
+    }
+    let result;
+    try {
+      result = await cups.printNativeTest(printer, { user: auth.username });
+    } catch (err) {
+      return fail(res, 502, err.message || '提交原生测试失败');
+    }
+    const job = {
+      id: store.newJobId(),
+      printer: name,
+      printerInfo: printer.info || printer.model,
+      title: '打印机原生打印测试',
+      files: [],
+      options: {},
+      status: 'queued',
+      user: auth.username,
+      userId: auth.userId,
+      via: auth.via,
+      cupsId: result.cupsId,
+      cupsInstance: CUPS_INSTANCE,
+      pages: 0,
+      note: result.method === 'pjl' ? 'PJL 原生自检' : 'CUPS 原生自检',
+      message: '',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    store.addStoredJob(job);
+    trackJob(job.id, result.cupsId);
+    return json(res, 202, { ok: true, job, method: result.method });
   }
 
   /* ---- 上传 ---- */

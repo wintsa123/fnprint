@@ -251,6 +251,35 @@ export async function listPrinters() {
   return printers;
 }
 
+/**
+ * 判断这台打印机能否执行“打印机原生自检”。
+ * 1) CUPS 标准命令：驱动声明 printer-commands 且支持 command 格式。
+ * 2) Brother 打印机常见支持 PJL 的 TESTPRINT 命令，作为 raw 作业发送。
+ * 返回 'cups-command' | 'pjl' | ''。
+ */
+export function nativeTestMethod(printer) {
+  const caps = printer?.capabilities || {};
+  const commands = (Array.isArray(caps.commands) ? caps.commands : [caps.commands])
+    .filter(Boolean)
+    .map((c) => String(c).toLowerCase());
+  const formats = (Array.isArray(caps.documentFormats) ? caps.documentFormats : [caps.documentFormats])
+    .filter(Boolean)
+    .map((f) => String(f).toLowerCase());
+  if (commands.includes('printselftestpage')
+    && formats.includes('application/vnd.cups-command')) {
+    return 'cups-command';
+  }
+  const scheme = String(printer?.deviceUri || '').split(':')[0].toLowerCase();
+  // 队列名可以由用户随意起，不能作为设备身份；只认描述、型号和设备 URI。
+  const identity = `${printer?.info || ''} ${printer?.model || ''} ${printer?.deviceUri || ''}`;
+  if (/brother/i.test(identity)
+    && formats.includes('application/vnd.cups-raw')
+    && ['socket', 'usb', 'lpd'].includes(scheme)) {
+    return 'pjl';
+  }
+  return '';
+}
+
 function normalizePrinter(group) {
   const get = (n) => {
     const e = group.attrs.get(n);
@@ -262,6 +291,30 @@ function normalizePrinter(group) {
   };
   const name = get('printer-name');
   const stateCode = get('printer-state');
+  const info = get('printer-info') || '';
+  const model = get('printer-make-and-model') || '';
+  const deviceUri = get('device-uri') || '';
+  const capabilities = {
+    media: getAll('media-supported'),
+    mediaDefault: get('media-default'),
+    mediaReady: getAll('media-ready'),
+    mediaSource: getAll('media-source-supported'),
+    mediaType: getAll('media-type-supported'),
+    sides: getAll('sides-supported'),
+    sidesDefault: get('sides-default'),
+    numberUp: getAll('number-up-supported'),
+    copies: get('copies-supported'),
+    orientation: getAll('orientation-requested-supported'),
+    colorMode: getAll('print-color-mode-supported'),
+    quality: getAll('print-quality-supported'),
+    resolution: getAll('printer-resolution-supported'),
+    outputBin: getAll('output-bin-supported'),
+    finishings: getAll('finishings-supported'),
+    documentFormats: getAll('document-format-supported'),
+    commands: getAll('printer-commands').map(String),
+    markerLevels: getAll('marker-levels'),
+  };
+  const nativeMethod = nativeTestMethod({ name, info, model, deviceUri, capabilities });
   return {
     name,
     uri: get('printer-uri-supported') || `ipp://localhost:631/printers/${encodeURIComponent(name)}`,
@@ -274,30 +327,13 @@ function normalizePrinter(group) {
       .filter((t) => !STATE_ECHO.includes(t)),
     accepting: get('printer-is-accepting-jobs') === true,
     shared: get('printer-is-shared') === true,
-    info: get('printer-info') || '',
+    info,
     location: get('printer-location') || '',
-    model: get('printer-make-and-model') || '',
-    deviceUri: get('device-uri') || '',
+    model,
+    deviceUri,
     uuid: get('printer-uuid') || '',
-    capabilities: {
-      media: getAll('media-supported'),
-      mediaDefault: get('media-default'),
-      mediaReady: getAll('media-ready'),
-      mediaSource: getAll('media-source-supported'),
-      mediaType: getAll('media-type-supported'),
-      sides: getAll('sides-supported'),
-      sidesDefault: get('sides-default'),
-      numberUp: getAll('number-up-supported'),
-      copies: get('copies-supported'),
-      orientation: getAll('orientation-requested-supported'),
-      colorMode: getAll('print-color-mode-supported'),
-      quality: getAll('print-quality-supported'),
-      resolution: getAll('printer-resolution-supported'),
-      outputBin: getAll('output-bin-supported'),
-      finishings: getAll('finishings-supported'),
-      documentFormats: getAll('document-format-supported'),
-      markerLevels: getAll('marker-levels'),
-    },
+    nativeTest: { supported: Boolean(nativeMethod), method: nativeMethod },
+    capabilities,
   };
 }
 
@@ -1418,11 +1454,11 @@ export async function jobAction(cupsId, action) {
 }
 
 /** 提交打印作业。options 为已校验的 IPP 属性集合。 */
-export async function printJob({ printer, filePath, title, ippAttrs = [], user }) {
+export async function printJob({ printer, filePath, title, ippAttrs = [], user, documentFormat = 'application/pdf' }) {
   const attrs = OPERATION_ATTRS([
     ['printer-uri', 'uri', `ipp://localhost:631/printers/${encodeURIComponent(printer)}`],
     ['job-name', 'nameWithoutLanguage', title || path.basename(filePath)],
-    ['document-format', 'mimeMediaType', 'application/pdf'],
+    ['document-format', 'mimeMediaType', documentFormat],
   ]);
   // 作业归属由此属性决定；传错会让作业挂到别人名下，之后连取消都做不了。
   attrs.push(['requesting-user-name', 'nameWithoutLanguage', user || RUN_USER]);
@@ -1442,6 +1478,35 @@ export async function printJob({ printer, filePath, title, ippAttrs = [], user }
   if (!jobId) throw new CupsError('CUPS 未返回作业号', res.status);
   const unsupported = all(res, 'unsupported-attributes');
   return { cupsId: jobId, status: res.status, unsupported };
+}
+
+const NATIVE_TEST_COMMAND = '#CUPS-COMMAND\nPrintSelfTestPage\n';
+const NATIVE_TEST_PJL = '\x1b%-12345X@PJL\r\n@PJL EXECUTE TESTPRINT\r\n\x1b%-12345X\r\n';
+
+/**
+ * 提交打印机原生自检作业。
+ * CUPS 支持的机型走 `application/vnd.cups-command`（scheduler 生成自检页）；
+ * 老款 Brother 机型通常没有 CUPS command 支持，但支持 PJL TESTPRINT，
+ * 这里用 raw 作业把 PJL 命令直接发给打印机。
+ */
+export async function printNativeTest(printer, { user } = {}) {
+  const method = nativeTestMethod(printer);
+  if (!method) throw new CupsError('这台打印机的当前驱动不支持原生自检，请使用“打印测试 1 页”');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fnprint-native-test-'));
+  const file = path.join(dir, 'native-test');
+  try {
+    fs.writeFileSync(file, method === 'cups-command' ? NATIVE_TEST_COMMAND : NATIVE_TEST_PJL, { mode: 0o600 });
+    const result = await printJob({
+      printer: printer.name,
+      filePath: file,
+      title: '打印机原生打印测试',
+      documentFormat: method === 'cups-command' ? 'application/vnd.cups-command' : 'application/vnd.cups-raw',
+      user,
+    });
+    return { ...result, method };
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 忽略 */ }
+  }
 }
 
 /** 服务健康检查。 */

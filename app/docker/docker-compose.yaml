@@ -1,6 +1,6 @@
 services:
   print:
-    image: ghcr.io/wintsa123/fnprint:0.3.2
+    image: ghcr.io/wintsa123/fnprint:0.3.3
     pull_policy: missing
     container_name: fnprint-service
     user: "${TRIM_UID}:${TRIM_GID}"

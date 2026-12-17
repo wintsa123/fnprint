@@ -2,7 +2,7 @@
 
 局域网打印机接入 + 远程文件打印。装在 NAS 上，手机、电脑、平板在任何网络下都能把文件丢给家里的打印机。
 
-> 当前版本 **0.3.2**。飞牛应用中心管理 Docker 容器，容器运行独立的 CUPS。
+> 当前版本 **0.3.3**。飞牛应用中心管理 Docker 容器，容器运行独立的 CUPS。
 
 ## 能力概览
 
@@ -90,6 +90,11 @@ dropped: ['打印机不支持双面打印', '打印机不支持 彩色 模式']
 ```
 
 能力集来自 `Get-Printer-Attributes`，字段包括 `media / mediaSource / mediaType / sides / numberUp / copies / orientation / colorMode / quality / resolution / outputBin / finishings / documentFormats / markerLevels`。
+
+打印机列表里的「打印测试页」是一个下拉菜单：
+
+- **打印测试 1 页**：与原来一致，用应用生成的测试页走完整的 PDF → CUPS 链路，可以验证纸张、驱动和渲染是否正常。
+- **打印机原生打印测试**：让打印机自己生成自检页，不经过应用的 PDF 转换。驱动声明了 CUPS 自检命令时发送 `application/vnd.cups-command`；常见的 Brother 网络/USB 队列支持 PJL 时改用 raw 作业发送 `@PJL EXECUTE TESTPRINT`。当前驱动不支持时该选项置灰。
 
 ## 从 NAS 打开文件
 
@@ -223,13 +228,13 @@ fnpack build -d fnprint --key /path/to/developer.key --cert /path/to/developer.c
 /usr/trim/bin/appcenter-cli install-fpk /vol1/fnprint-src/fnprint.fpk -v 1
 ```
 
-安装时由应用中心加载 Compose，自动从 GHCR 拉取预构建的 `ghcr.io/wintsa123/fnprint:0.3.2` 镜像并启动服务。发布 FPK 前，需要让该版本镜像可匿名拉取。
+安装时由应用中心加载 Compose，自动从 GHCR 拉取预构建的 `ghcr.io/wintsa123/fnprint:0.3.3` 镜像并启动服务。发布 FPK 前，需要让该版本镜像可匿名拉取。
 
 在发布端构建镜像：
 
 ```bash
-docker build --platform linux/amd64 -t ghcr.io/wintsa123/fnprint:0.3.2 -f app/docker/Dockerfile app
-docker push ghcr.io/wintsa123/fnprint:0.3.2
+docker build --platform linux/amd64 -t ghcr.io/wintsa123/fnprint:0.3.3 -f app/docker/Dockerfile app
+docker push ghcr.io/wintsa123/fnprint:0.3.3
 ```
 
 从原生版升级后，在应用内重新添加打印机。配置和历史沿用原数据目录，旧作业状态请在原 CUPS 队列中查看。
@@ -259,7 +264,7 @@ TOKEN=$(python3 -c "import json;print(json.load(open('/vol1/@appdata/fnprint/dat
 curl "http://127.0.0.1:8099/api/state?token=$TOKEN"
 ```
 
-健康检查：`GET /healthz` → `{"ok":true,"version":"0.3.2"}`
+健康检查：`GET /healthz` → `{"ok":true,"version":"0.3.3"}`
 
 ## API
 
@@ -272,6 +277,7 @@ curl "http://127.0.0.1:8099/api/state?token=$TOKEN"
 | DELETE | `/api/printers/:name` | 移除 |
 | POST | `/api/printers/:name/default` | 设为默认 |
 | POST | `/api/printers/:name/control` | `{action: pause\|resume\|accept\|reject}` |
+| POST | `/api/printers/:name/native-test` | 提交打印机原生自检（CUPS 自检命令或 Brother PJL）；不支持或设备被阻塞时返回 409 |
 | GET | `/api/discover?force=1` | 局域网 + USB 扫描（15 秒缓存；USB 候选带 `source: "usb"`，并返回 `usbAvailable` / `usbReason`） |
 | GET | `/api/drivers` | 驱动总览：lpinfo 可用驱动 + 清单 + 已装 + 健康 |
 | GET | `/api/drivers/health` | 驱动安装环境自检 |
@@ -651,7 +657,7 @@ jobs/{id} → options + printer → preview?printer=X&paper=A4&docmode=certifica
 
 - 直接浏览 NAS 文件的范围是打印中心的共享目录。其他目录可通过网页上传。
 - 此版本支持局域网打印机和 USB 直连打印机；并口、串口等其他连接方式尚未提供。
-- 只处理 PDF 渲染链路，不支持打印机专有的 PCL/PS 直通（`document-format` 固定为 `application/pdf`）。
+- 普通打印只处理 PDF 渲染链路，不支持把用户文件按打印机专有的 PCL/PS 直通（`document-format` 固定为 `application/pdf`）。打印机原生自检是唯一例外，只发送固定的自检命令或 PJL 文本。
 - 不支持的输入格式会在提交时报 `不支持的文件类型：xxx`，不会静默丢弃。
 - 作业状态依赖轮询（首轮 1.5 秒，之后 3 秒），不是推送。
 - 服务重启会丢失内存中的跟踪器，启动时用 `reconcileJobs()` 向 CUPS 重新对齐状态。
@@ -661,7 +667,7 @@ jobs/{id} → options + printer → preview?printer=X&paper=A4&docmode=certifica
 
 **源码已开源：<https://github.com/wintsa123/fnprint>**，`0.2.1` 可本地安装使用（`--nosign` 包，需在应用中心接受本地应用风险提示）。
 
-0.3.2 是 x86 Docker 版。通过 `fnpack build` 使用飞牛开发者证书生成送审包。
+0.3.3 是 x86 Docker 版。通过 `fnpack build` 使用飞牛开发者证书生成送审包。
 
 ### 签名材料（不入库）
 

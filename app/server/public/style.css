@@ -866,6 +866,28 @@ select::-ms-expand { display: none; }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
+/* 打印机行里的动作型下拉菜单：尺寸与旁边的 .btn.sm 对齐，按钮宽度随文案。 */
+.dropmenu.action-menu { width: auto; flex: 0 0 auto; }
+.dropmenu.action-menu .dropmenu-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  min-height: 0;
+  padding: 4px 28px 4px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  background: var(--panel-2);
+  box-shadow: none;
+}
+.dropmenu.action-menu .dropmenu-trigger::after {
+  right: 11px;
+  width: 5px;
+  height: 5px;
+  border-width: 0 1.5px 1.5px 0;
+}
+.dropmenu-list.action-menu-list { font-size: 13px; }
+
 /* 多行文本框与数字框也统一一下 */
 input[type="number"] { font-variant-numeric: tabular-nums; }
 input[type="number"]::-webkit-outer-spin-button,
